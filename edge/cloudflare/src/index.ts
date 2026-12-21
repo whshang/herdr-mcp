@@ -23,11 +23,13 @@
 import { handleArtifactRequest, sweepExpiredArtifacts } from "./artifact-relay.js";
 import {
   authenticateStaticMcpBearer,
+  extractEd25519AuthHeaders,
   extractLinkCredential,
+  isAllowedRequestOrigin,
   SharedSecretLinkAuthenticator,
   hasLinkApplicationProtocol,
 } from "./auth.js";
-import type { Env } from "./env.js";
+import { resolveDeviceAuthMode, type Env } from "./env.js";
 import { errorResult } from "./errors.js";
 import { edgeIdentity, MCP_SERVER_VERSION } from "./version.js";
 import { EPOCH2_CONTRACT } from "./contracts/epoch2.js";
@@ -48,18 +50,23 @@ import { DeviceRegistryDO } from "./device-registry-do.js";
 import {
   authenticateDeviceCredential,
   authenticateDeviceCredentialForDirectSync,
+  authenticateModeAwareDevice,
   consumeDeviceUpgradeBridge,
   consumePairingSession,
   createPairingSession,
   ensureLegacyDeviceRegistration,
+  getDeviceAuthAudit,
+  issueAuthChallenge,
   issueDeviceDirectToken,
   listPublicDevices,
+  readBodyBytesAndJsonBounded,
   renameRegisteredDevice,
   rebindRegisteredDeviceCredential,
   resolveDeviceRouteWithContext,
   revokeDeviceDirectTokens,
   revokeRegisteredDevice,
   resolveDeviceRoute,
+  selfClaimDevicePublicKey,
   syncDeviceDirectTokens,
   upsertDeviceTailnetBinding,
 } from "./device-directory.js";
@@ -230,11 +237,13 @@ export default {
 
     // ---- /info: route + stage table.
     if (request.method === "GET" && url.pathname === "/info") {
+      const authMode = resolveDeviceAuthMode(env);
       return jsonResponse({
         ok: true,
         service: identity.edgeProject,
         stage: identity.edgeEnv,
         edgeVersion: identity.edgeVersion,
+        deviceAuthMode: authMode.ok ? authMode.mode : "invalid",
         publicContract: { epoch: identity.contractEpoch, hash: identity.contractHash },
         runtimeContract: { epoch: identity.runtimeContractEpoch, hash: identity.runtimeContractHash },
         previousRuntimeContract: {
@@ -244,8 +253,11 @@ export default {
         routes: [
           { path: "/health", stage: "stable" },
           { path: "/info", stage: "dev" },
+          { path: "/auth/challenge", stage: "pair-ed25519 single-use host-bound challenge" },
           { path: "/ws/:workstationId", stage: "dev (WS upgrade, link auth)" },
           { path: "/status/:workstationId", stage: "dev (DO presence)" },
+          { path: "/devices/self-claim", stage: "device self-claim Ed25519 public key" },
+          { path: "/devices/auth-audit", stage: "fleet-admin device auth audit statistics" },
           { path: "/devices/revoke-self", stage: "device self-revoke (exact credential binding)" },
           { path: "/devices/revoke", stage: "fleet-admin revoke of any enrolled device" },
           { path: "/devices", stage: "fleet-admin device inventory" },
@@ -957,16 +969,140 @@ export default {
     // stored or logged; the DO keeps only digest-keyed, HMAC-bound verifiers.
     // The six-digit code NEVER travels in a URL/URI/query — consumption is
     // JSON-body-only; only the pairing_id may appear in a descriptor/fragment.
+    if (request.method === "POST" && url.pathname === "/auth/challenge") {
+      const modeRes = resolveDeviceAuthMode(env);
+      if (!modeRes.ok) return noStoreJsonResponse({ ok: false, code: modeRes.code }, 503);
+      if (modeRes.mode === "off") {
+        return noStoreJsonResponse({ ok: false, code: "ed25519_auth_disabled" }, 503);
+      }
+      const boundHost = url.hostname.toLowerCase();
+      if (!isAllowedRequestOrigin(request.headers.get("origin"), url, new Set([boundHost]))) {
+        return noStoreJsonResponse({ ok: false, code: "challenge_origin_mismatch" }, 403);
+      }
+      const parsed = await readBodyBounded(request, 4 * 1024);
+      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.workstation_id !== "string") {
+        const code = parsed.ok ? "bad_request" : parsed.code;
+        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      }
+      for (const key of Object.keys(parsed.value)) {
+        if (key !== "workstation_id" && key !== "purpose" && key !== "ttl_seconds") {
+          return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+        }
+      }
+      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
+      const issued = await issueAuthChallenge(registry, {
+        workstation_id: parsed.value.workstation_id,
+        bound_host: boundHost,
+        ...(parsed.value.purpose !== undefined ? { purpose: parsed.value.purpose as "authenticate" | "ws_link" | "self_claim" } : {}),
+        ...(parsed.value.ttl_seconds !== undefined ? { ttl_seconds: parsed.value.ttl_seconds as number } : {}),
+      });
+      return noStoreJsonResponse(issued.body, issued.status);
+    }
+
+    if (request.method === "GET" && url.pathname === "/devices/auth-audit") {
+      const fleetAdmin = await authenticateFleetAdmin(request, env);
+      if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "device_inventory_admin_required" }, 401);
+      const modeRes = resolveDeviceAuthMode(env);
+      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
+      const audit = await getDeviceAuthAudit(registry);
+      return noStoreJsonResponse(
+        {
+          ...audit.body,
+          auth_mode: modeRes.ok ? modeRes.mode : "invalid",
+        },
+        audit.status,
+      );
+    }
+
+    if (request.method === "POST" && url.pathname === "/devices/self-claim") {
+      const modeRes = resolveDeviceAuthMode(env);
+      if (!modeRes.ok) return noStoreJsonResponse({ ok: false, code: modeRes.code }, 503);
+      if (modeRes.mode === "off") {
+        return noStoreJsonResponse({ ok: false, code: "ed25519_auth_disabled" }, 503);
+      }
+      if (modeRes.mode === "enforce") {
+        return noStoreJsonResponse({ ok: false, code: "bearer_auth_disabled" }, 403);
+      }
+      const requestHost = url.hostname.toLowerCase();
+      if (!isAllowedRequestOrigin(request.headers.get("origin"), url, new Set([requestHost]))) {
+        return noStoreJsonResponse({ ok: false, code: "challenge_origin_mismatch" }, 403);
+      }
+      const bodyRead = await readBodyBytesAndJsonBounded(request, 4 * 1024);
+      if (!bodyRead.ok) {
+        return noStoreJsonResponse({ ok: false, code: bodyRead.code }, bodyRead.status);
+      }
+      if (!isRecord(bodyRead.value) || typeof bodyRead.value.public_key !== "string") {
+        return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+      }
+      for (const key of Object.keys(bodyRead.value)) {
+        if (key !== "public_key" && key !== "workstation_id") {
+          return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+        }
+      }
+      const headerWs = request.headers.get("x-herdr-workstation")?.trim() ?? "";
+      const bodyWs = typeof bodyRead.value.workstation_id === "string" ? bodyRead.value.workstation_id.trim() : null;
+      if (!headerWs || !/^[A-Za-z0-9_.-]{1,64}$/.test(headerWs)) {
+        return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+      }
+      if (bodyWs !== null && bodyWs !== headerWs) {
+        return noStoreJsonResponse({ ok: false, code: "workstation_id_mismatch" }, 400);
+      }
+      const bearer = extractLinkCredential(request);
+      if (!bearer.ok || bearer.transport !== "authorization") {
+        return noStoreJsonResponse({ ok: false, code: "link_auth_failed" }, 401);
+      }
+      const edHeaders = extractEd25519AuthHeaders(request);
+      if (edHeaders === "absent" || !edHeaders.ok) {
+        return noStoreJsonResponse({ ok: false, code: "link_auth_failed" }, 401);
+      }
+      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
+      const claimed = await selfClaimDevicePublicKey(registry, {
+        workstation_id: headerWs,
+        credential: bearer.credential,
+        challenge_id: edHeaders.challengeId,
+        signature_b64u: edHeaders.signatureB64u,
+        public_key: bodyRead.value.public_key,
+        request_host: requestHost,
+        request_path: `${url.pathname}${url.search}`,
+        body_sha256: bodyRead.bodySha256,
+      });
+      if (claimed.status === 409 && claimed.body.code === "public_key_already_bound") {
+        logger.warn("device.self_claim_hijack_blocked", {
+          workstation_id: headerWs,
+          alert_id: claimed.body.alert_id ?? null,
+          existing_key_fingerprint: claimed.body.existing_key_fingerprint ?? null,
+          attempted_key_fingerprint: claimed.body.attempted_key_fingerprint ?? null,
+        });
+      }
+      return noStoreJsonResponse(claimed.body, claimed.status);
+    }
+
     if (request.method === "GET" && url.pathname === "/devices") {
       const fleetAdmin = await authenticateFleetAdmin(request, env);
       if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "device_inventory_admin_required" }, 401);
+      const modeRes = resolveDeviceAuthMode(env);
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
       try {
-        const devices = await listPublicDevices(
-          registry,
-          (workstationId) => env.WORKSTATION_DO.get(env.WORKSTATION_DO.idFromName(workstationId)),
-        );
-        return noStoreJsonResponse({ ok: true, devices, observed_at_ms: Date.now() });
+        const [devices, audit] = await Promise.all([
+          listPublicDevices(
+            registry,
+            (workstationId) => env.WORKSTATION_DO.get(env.WORKSTATION_DO.idFromName(workstationId)),
+          ),
+          getDeviceAuthAudit(registry),
+        ]);
+        return noStoreJsonResponse({
+          ok: true,
+          devices,
+          auth_audit: audit.status === 200
+            ? {
+                auth_mode: modeRes.ok ? modeRes.mode : "invalid",
+                enforce_ready: audit.body.enforce_ready ?? false,
+                counts: audit.body.counts ?? null,
+                recent_auth_methods: audit.body.recent_auth_methods ?? null,
+              }
+            : null,
+          observed_at_ms: Date.now(),
+        });
       } catch {
         return noStoreJsonResponse({ ok: false, code: "device_registry_unavailable" }, 503);
       }
@@ -999,13 +1135,35 @@ export default {
     if (request.method === "POST" && url.pathname === "/devices/pairings") {
       const fleetAdmin = await authenticateFleetAdmin(request, env);
       if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "pairing_admin_required" }, 401);
+      const modeRes = resolveDeviceAuthMode(env);
+      if (!modeRes.ok) return noStoreJsonResponse({ ok: false, code: modeRes.code }, 503);
       const parsed = await readBodyBounded(request, 8 * 1024);
       if (!parsed.ok || !isRecord(parsed.value)) {
         const code = parsed.ok ? "bad_request" : parsed.code;
         return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
       }
-      const input: { ttl_seconds?: number; name?: string; worker_context: string; require_empty_fleet?: boolean; recover_device_id?: string } = {
+      const transportPolicy = parsed.value.transport_policy === undefined ? "any" : parsed.value.transport_policy;
+      if (transportPolicy !== "any" && transportPolicy !== "direct_only") {
+        return noStoreJsonResponse({ ok: false, code: "invalid_transport_policy" }, 400);
+      }
+      if (transportPolicy === "direct_only" && modeRes.mode === "off") {
+        return noStoreJsonResponse({ ok: false, code: "ed25519_auth_disabled" }, 503);
+      }
+      if (transportPolicy !== "direct_only" && modeRes.mode === "enforce") {
+        return noStoreJsonResponse({ ok: false, code: "direct_only_pairing_required" }, 403);
+      }
+      const input: {
+        ttl_seconds?: number;
+        name?: string;
+        worker_context: string;
+        require_empty_fleet?: boolean;
+        recover_device_id?: string;
+        transport_policy?: "any" | "direct_only";
+        bound_host?: string;
+      } = {
         worker_context: pairingWorkerContext(env),
+        transport_policy: transportPolicy,
+        ...(transportPolicy === "direct_only" ? { bound_host: url.hostname.toLowerCase() } : {}),
       };
       if (parsed.value.ttl_seconds !== undefined) input.ttl_seconds = parsed.value.ttl_seconds as number;
       if (parsed.value.name !== undefined) input.name = parsed.value.name as string;
@@ -1023,53 +1181,102 @@ export default {
             code: result.pairing.code,
             expires_at_ms: result.pairing.expires_at_ms,
             worker_origin: url.origin,
+            ...(result.pairing.transport_policy === "direct_only"
+              ? { transport_policy: "direct_only", window_max_ttl_seconds: 600 }
+              : {}),
           })
         : noStoreJsonResponse({ ok: false, code: result.code }, result.status);
     }
 
     if (request.method === "POST" && url.pathname === "/devices/pairings/consume") {
+      const modeRes = resolveDeviceAuthMode(env);
+      if (!modeRes.ok) return noStoreJsonResponse({ ok: false, code: modeRes.code }, 503);
       const parsed = await readBodyBounded(request, 8 * 1024);
       if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.pairing_id !== "string" || typeof parsed.value.code !== "string") {
         const code = parsed.ok ? "bad_request" : parsed.code;
         return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
       }
-      const input: { pairing_id: string; code: string; name?: string; worker_context: string } = {
+      const viaRelay = isViaRelayRequest(request);
+      const hasPublicKeyField = parsed.value.public_key !== undefined || parsed.value.public_key_proof !== undefined;
+      if (viaRelay && hasPublicKeyField) {
+        return noStoreJsonResponse({ ok: false, code: "direct_only_pairing_required", fallback_allowed: false }, 403);
+      }
+      if (modeRes.mode === "off" && hasPublicKeyField) {
+        return noStoreJsonResponse({ ok: false, code: "ed25519_auth_disabled", fallback_allowed: false }, 503);
+      }
+      const input: {
+        pairing_id: string;
+        code: string;
+        name?: string;
+        worker_context: string;
+        via_relay: boolean;
+        request_host: string;
+        enforce_direct_only: boolean;
+        public_key?: string;
+        public_key_proof?: string;
+      } = {
         pairing_id: parsed.value.pairing_id,
         code: parsed.value.code,
         worker_context: pairingWorkerContext(env),
+        via_relay: viaRelay,
+        request_host: url.hostname.toLowerCase(),
+        enforce_direct_only: modeRes.mode === "enforce",
       };
       if (parsed.value.name !== undefined) input.name = parsed.value.name as string;
+      if (typeof parsed.value.public_key === "string") input.public_key = parsed.value.public_key;
+      if (typeof parsed.value.public_key_proof === "string") input.public_key_proof = parsed.value.public_key_proof;
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
       const result = await consumePairingSession(registry, input);
       const linkUpstreamOrigin = resolveWorkersDevLinkUpstreamOrigin(env);
-      return result.ok
-        ? noStoreJsonResponse({
-            ok: true,
-            device_id: result.credential.device_id,
-            workstation_id: result.credential.workstation_id,
-            credential_id: result.credential.credential_id,
-            device_secret: result.credential.device_secret,
-            recovered_existing: result.credential.recovered_existing,
-            ...(linkUpstreamOrigin ? { link_upstream_origin: linkUpstreamOrigin } : {}),
-          })
-        : noStoreJsonResponse({ ok: false, code: result.code }, result.status);
+      if (!result.ok) {
+        return noStoreJsonResponse(
+          {
+            ok: false,
+            code: result.code,
+            ...(result.fallback_allowed !== undefined ? { fallback_allowed: result.fallback_allowed } : {}),
+          },
+          result.status,
+        );
+      }
+      if (modeRes.mode === "enforce" && result.credential.transport_policy !== "direct_only") {
+        return noStoreJsonResponse({ ok: false, code: "direct_only_pairing_required", fallback_allowed: false }, 403);
+      }
+      return noStoreJsonResponse({
+        ok: true,
+        device_id: result.credential.device_id,
+        workstation_id: result.credential.workstation_id,
+        credential_id: result.credential.credential_id,
+        ...(result.credential.device_secret !== undefined ? { device_secret: result.credential.device_secret } : {}),
+        recovered_existing: result.credential.recovered_existing,
+        ...(result.credential.public_key_bound ? { public_key_bound: true } : {}),
+        ...(result.credential.public_key_fingerprint ? { public_key_fingerprint: result.credential.public_key_fingerprint } : {}),
+        ...(result.credential.auth_mode ? { auth_mode: result.credential.auth_mode } : {}),
+        ...(result.credential.transport_policy === "direct_only" ? { transport_policy: "direct_only" } : {}),
+        ...(linkUpstreamOrigin ? { link_upstream_origin: linkUpstreamOrigin } : {}),
+      });
     }
 
     if (request.method === "POST" && url.pathname === "/devices/revoke-self") {
-      const parsed = await readBodyBounded(request, 8 * 1024);
-      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.workstation_id !== "string") {
-        const code = parsed.ok ? "bad_request" : parsed.code;
-        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      const bodyRead = await readBodyBytesAndJsonBounded(request, 8 * 1024);
+      if (!bodyRead.ok || !isRecord(bodyRead.value) || typeof bodyRead.value.workstation_id !== "string") {
+        const code = bodyRead.ok ? "bad_request" : bodyRead.code;
+        return noStoreJsonResponse({ ok: false, code }, !bodyRead.ok ? bodyRead.status : 400);
       }
-      const workstationId = parsed.value.workstation_id.trim();
+      const workstationId = bodyRead.value.workstation_id.trim();
       if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) {
         return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
       }
-      const extracted = extractLinkCredential(request);
-      if (!extracted.ok) return noStoreJsonResponse({ ok: false, code: "link_auth_failed" }, 401);
+      const authenticated = await authenticateModeAwareDevice(request, env, {
+        workstationId,
+        precomputedBodySha256: bodyRead.bodySha256,
+      });
+      if (!authenticated.ok) {
+        const status = authenticated.status === 503 || authenticated.status === 413 || authenticated.status === 400
+          ? authenticated.status
+          : 401;
+        return noStoreJsonResponse({ ok: false, code: authenticated.code }, status);
+      }
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-      const authenticated = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
-      if (!authenticated.ok) return noStoreJsonResponse({ ok: false, code: authenticated.code }, 401);
       const revoked = await revokeRegisteredDevice(registry, authenticated.device_id);
       if (revoked.ok) return noStoreJsonResponse({ ok: true, device_id: revoked.device_id });
       return noStoreJsonResponse(
@@ -1079,30 +1286,43 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/devices/rename-self") {
-      const parsed = await readBodyBounded(request, 8 * 1024);
-      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.workstation_id !== "string" || typeof parsed.value.name !== "string") {
-        const code = parsed.ok ? "bad_request" : parsed.code;
-        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      const bodyRead = await readBodyBytesAndJsonBounded(request, 8 * 1024);
+      if (!bodyRead.ok || !isRecord(bodyRead.value) || typeof bodyRead.value.workstation_id !== "string" || typeof bodyRead.value.name !== "string") {
+        const code = bodyRead.ok ? "bad_request" : bodyRead.code;
+        return noStoreJsonResponse({ ok: false, code }, !bodyRead.ok ? bodyRead.status : 400);
       }
-      const workstationId = parsed.value.workstation_id.trim();
-      const name = parsed.value.name.trim();
+      const workstationId = bodyRead.value.workstation_id.trim();
+      const name = bodyRead.value.name.trim();
       if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId) || !name || name.length > 128) {
         return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
       }
-      const extracted = extractLinkCredential(request);
-      if (!extracted.ok) return noStoreJsonResponse({ ok: false, code: "link_auth_failed" }, 401);
-      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-      const deviceAuth = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
+      const deviceAuth = await authenticateModeAwareDevice(request, env, {
+        workstationId,
+        precomputedBodySha256: bodyRead.bodySha256,
+      });
       let authorized = deviceAuth.ok;
-      if (!authorized) {
-        const fleetAdmin = await authenticateFleetAdmin(request, env);
+      // BLOCKER-2: when Ed25519 auth fails, NEVER invoke a second device auth
+      // check (zero double-consumption). Only bearer failures may check operator
+      // bearer or legacy DEFAULT_WORKSTATION_ID fallback.
+      if (!deviceAuth.ok && (!deviceAuth.presentation?.ok || deviceAuth.presentation.kind !== "ed25519")) {
         const presentedWorkstation = request.headers.get("x-herdr-workstation")?.trim() ?? "";
-        authorized = fleetAdmin !== null
-          && workstationId === env.DEFAULT_WORKSTATION_ID
-          && presentedWorkstation === workstationId;
+        if (workstationId === env.DEFAULT_WORKSTATION_ID && presentedWorkstation === workstationId) {
+          const mcp = await authenticateEdgeMcpRequest(request, env);
+          if (mcp.ok && (mcp.source === "dev_bearer" || mcp.source === "static_bearer")) {
+            authorized = true;
+          } else if (
+            deviceAuth.mode !== "enforce" &&
+            deviceAuth.mode !== "invalid" &&
+            (deviceAuth.code === "device_not_found" || deviceAuth.code === "device_credential_missing")
+          ) {
+            const legacy = new SharedSecretLinkAuthenticator({ secret: env.LINK_SHARED_SECRET });
+            authorized = legacy.authenticate(request, workstationId, Date.now()).ok;
+          }
+        }
       }
       if (!authorized) return noStoreJsonResponse({ ok: false, code: "rename_auth_failed" }, 401);
 
+      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
       const renamed = await renameRegisteredDevice(registry, workstationId, name);
       if (renamed.ok) {
         return noStoreJsonResponse({
@@ -1443,13 +1663,21 @@ export default {
         return jsonResponse(errorResult("bad_request", { message: "missing herdr-link.v1 websocket subprotocol" }), 400);
       }
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-      const extracted = extractLinkCredential(request);
-      const deviceAuth = extracted.ok
-        ? await authenticateDeviceCredential(registry, workstationId, extracted.credential)
-        : { ok: false as const, code: "link_auth_failed" as const };
+      const deviceAuth = await authenticateModeAwareDevice(request, env, {
+        workstationId,
+        expectedPurpose: "ws_link",
+      });
       let authenticatedBy: "device" | "legacy" | null = deviceAuth.ok ? "device" : null;
 
-      if (!authenticatedBy && !deviceAuth.ok && env.DEFAULT_WORKSTATION_ID === workstationId) {
+      if (
+        !authenticatedBy &&
+        !deviceAuth.ok &&
+        deviceAuth.presentation?.ok &&
+        deviceAuth.presentation.kind === "bearer" &&
+        deviceAuth.mode !== "enforce" &&
+        deviceAuth.mode !== "invalid" &&
+        env.DEFAULT_WORKSTATION_ID === workstationId
+      ) {
         const legacyEligible = deviceAuth.code === "device_not_found" || deviceAuth.code === "device_credential_missing";
         if (legacyEligible) {
           const authenticator = new SharedSecretLinkAuthenticator({ secret: env.LINK_SHARED_SECRET });
@@ -2073,6 +2301,14 @@ function resolveWorkersDevLinkUpstreamOrigin(env: Env): string | null {
   return normalizeWorkersDevOrigin(env.LINK_UPSTREAM_ORIGIN);
 }
 
+function isViaRelayRequest(request: Request): boolean {
+  if (request.headers.has("x-herdr-relay-path") || request.headers.has("x-herdr-relay-hop")) {
+    return true;
+  }
+  const ua = request.headers.get("user-agent")?.trim().toLowerCase() ?? "";
+  return ua.startsWith("herdr-relay-");
+}
+
 /**
  * Strict enrolled-device authentication for tailnet binding and direct token
  * issuance. Never delegates to `authenticateFleetDevice` and never accepts
@@ -2082,24 +2318,22 @@ async function authenticateStrictDevice(
   request: Request,
   env: Env,
 ): Promise<
-  | { ok: true; device_id: string; credential_id: string }
+  | { ok: true; device_id: string; credential_id: string | null }
   | { ok: false; code: string; status: number }
 > {
   const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
   if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) {
     return { ok: false, code: "link_auth_failed", status: 401 };
   }
-  const extracted = extractLinkCredential(request);
-  if (!extracted.ok) {
-    return { ok: false, code: "link_auth_failed", status: 401 };
-  }
-  const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-  const auth = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
+  const auth = await authenticateModeAwareDevice(request, env, { workstationId });
   if (auth.ok) {
     return { ok: true, device_id: auth.device_id, credential_id: auth.credential_id };
   }
   if (auth.code === "device_revoked" || auth.code === "device_suspended") {
     return { ok: false, code: auth.code, status: 403 };
+  }
+  if (auth.status === 503 || auth.status === 413 || auth.status === 400 || auth.status === 403) {
+    return { ok: false, code: auth.code, status: auth.status };
   }
   return { ok: false, code: "link_auth_failed", status: 401 };
 }
@@ -2110,32 +2344,29 @@ async function authenticateStrictDevice(
  * presenting its real stored credential to pull its own signed denial snapshot
  * (`target_device_active: false`) without accepting wrong secrets, OAuth
  * tokens, or legacy `LINK_SHARED_SECRET`.
+ * Single-call `allowInactive: true` ensures Ed25519 challenges are never
+ * double-consumed.
  */
 async function authenticateStrictDeviceForDirectSync(
   request: Request,
   env: Env,
 ): Promise<
-  | { ok: true; device_id: string; credential_id: string }
+  | { ok: true; device_id: string; credential_id: string | null }
   | { ok: false; code: string; status: number }
 > {
   const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
   if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) {
     return { ok: false, code: "link_auth_failed", status: 401 };
   }
-  const extracted = extractLinkCredential(request);
-  if (!extracted.ok) {
-    return { ok: false, code: "link_auth_failed", status: 401 };
-  }
-  const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-  const auth = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
+  const auth = await authenticateModeAwareDevice(request, env, {
+    workstationId,
+    allowInactive: true,
+  });
   if (auth.ok) {
     return { ok: true, device_id: auth.device_id, credential_id: auth.credential_id };
   }
-  if (auth.code === "device_revoked" || auth.code === "device_suspended") {
-    const syncAuth = await authenticateDeviceCredentialForDirectSync(registry, workstationId, extracted.credential);
-    if (syncAuth.ok) {
-      return { ok: true, device_id: syncAuth.device_id, credential_id: syncAuth.credential_id };
-    }
+  if (auth.status === 503 || auth.status === 413 || auth.status === 400 || auth.status === 403) {
+    return { ok: false, code: auth.code, status: auth.status };
   }
   return { ok: false, code: "link_auth_failed", status: 401 };
 }
@@ -2201,18 +2432,19 @@ async function authenticateLabelAuthority(
   if (mcp.ok && (mcp.source === "dev_bearer" || mcp.source === "static_bearer")) {
     return { ok: true, principal: `operator:${mcp.source}` };
   }
-  const ownerIdentity = await authenticateOwnerDeviceIdentity(request, env);
-  if (ownerIdentity && ownerIdentity.authSource === "device_credential" && ownerIdentity.deviceId) {
+  // Single-call device authentication: determines BOTH fleet membership and
+  // DEFAULT_WORKSTATION_ID ownership in one DO call (never double-consumes
+  // single-use Ed25519 challenges).
+  const ownerIdentity = await authenticateOwnerDeviceIdentity(request, env, {
+    allowNonOwnerFleetResult: true,
+  });
+  if (!ownerIdentity) {
+    return { ok: false, code: "connector_owner_device_required", status: 401 };
+  }
+  if (ownerIdentity.isOwner && ownerIdentity.authSource === "device_credential" && ownerIdentity.deviceId) {
     return { ok: true, principal: `device:${ownerIdentity.deviceId}` };
   }
-  // Distinguish an authenticated fleet principal that is not label-authorized
-  // (non-owner enrolled device, legacy shared-secret owner) from no
-  // credential at all.
-  const fleetDevice = await authenticateFleetDevice(request, env);
-  if (fleetDevice) {
-    return { ok: false, code: "connector_owner_device_mismatch", status: 403 };
-  }
-  return { ok: false, code: "connector_owner_device_required", status: 401 };
+  return { ok: false, code: "connector_owner_device_mismatch", status: 403 };
 }
 
 async function authenticateFleetDeviceIdentity(
@@ -2221,17 +2453,22 @@ async function authenticateFleetDeviceIdentity(
 ): Promise<{ principal: string; deviceId: string; authSource: "device_credential" | "legacy_secret" } | null> {
   const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
   if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) return null;
-  const extracted = extractLinkCredential(request);
-  if (!extracted.ok) return null;
 
-  const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-  const deviceAuth = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
+  const deviceAuth = await authenticateModeAwareDevice(request, env, { workstationId });
   if (deviceAuth.ok) {
     return {
       principal: `device:${deviceAuth.device_id}`,
       deviceId: deviceAuth.device_id,
       authSource: "device_credential",
     };
+  }
+  if (
+    !deviceAuth.presentation?.ok ||
+    deviceAuth.presentation.kind !== "bearer" ||
+    deviceAuth.mode === "enforce" ||
+    deviceAuth.mode === "invalid"
+  ) {
+    return null;
   }
   if (deviceAuth.code !== "device_not_found" && deviceAuth.code !== "device_credential_missing") {
     return null;
@@ -2243,6 +2480,7 @@ async function authenticateFleetDeviceIdentity(
   const legacy = new SharedSecretLinkAuthenticator({ secret: env.LINK_SHARED_SECRET });
   if (!legacy.authenticate(request, workstationId, Date.now()).ok) return null;
   try {
+    const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
     const registered = await ensureLegacyDeviceRegistration(registry, workstationId);
     return {
       principal: `device:${registered.device_id}`,
@@ -2292,36 +2530,53 @@ async function fleetDeviceMembership(
 // an authenticated owner device. That owner may target any non-revoked device
 // in the same fleet. Keep this check distinct from authenticateFleetAdmin.
 async function authenticateOwnerDevice(request: Request, env: Env): Promise<string | null> {
-  return (await authenticateOwnerDeviceIdentity(request, env))?.workstationId ?? null;
+  const identity = await authenticateOwnerDeviceIdentity(request, env);
+  return identity?.isOwner ? identity.workstationId : null;
 }
 
 /**
  * Same checks as authenticateOwnerDevice (it delegates here), but also returns the registry
  * device_id when the owner authenticated with a device credential. Legacy shared-secret owner
  * auth has no device identity: device_id is null.
+ * Single-call `ownerWorkstationId` ensures Ed25519 challenges are never double-consumed.
  */
 async function authenticateOwnerDeviceIdentity(
   request: Request,
   env: Env,
-): Promise<{ workstationId: string; deviceId: string | null; authSource: "device_credential" | "legacy_secret" } | null> {
+  options?: { allowNonOwnerFleetResult?: boolean },
+): Promise<{ workstationId: string; deviceId: string | null; authSource: "device_credential" | "legacy_secret"; isOwner: boolean } | null> {
   const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
   const ownerWorkstationId = env.DEFAULT_WORKSTATION_ID?.trim() ?? "";
-  if (!ownerWorkstationId || !workstationId) return null;
-  const extracted = extractLinkCredential(request);
-  if (!extracted.ok) return null;
+  if (!workstationId) return null;
+  if (!ownerWorkstationId && !options?.allowNonOwnerFleetResult) return null;
 
-  const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-  const deviceAuth = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
+  const deviceAuth = await authenticateModeAwareDevice(request, env, {
+    workstationId,
+    ...(ownerWorkstationId ? { ownerWorkstationId } : {}),
+  });
   if (deviceAuth.ok) {
-    if (workstationId === ownerWorkstationId) {
-      return { workstationId, deviceId: deviceAuth.device_id, authSource: "device_credential" };
-    }
-    const ownerAliasAuth = await authenticateDeviceCredential(registry, ownerWorkstationId, extracted.credential);
-    return ownerAliasAuth.ok && ownerAliasAuth.device_id === deviceAuth.device_id
-      ? { workstationId, deviceId: deviceAuth.device_id, authSource: "device_credential" }
-      : null;
+    const isOwner = Boolean(
+      ownerWorkstationId &&
+      (workstationId === ownerWorkstationId || deviceAuth.matches_owner_workstation === true),
+    );
+    if (!isOwner && !options?.allowNonOwnerFleetResult) return null;
+    return {
+      workstationId,
+      deviceId: deviceAuth.device_id,
+      authSource: "device_credential",
+      isOwner,
+    };
   }
-  if (workstationId !== ownerWorkstationId) return null;
+  if (
+    !ownerWorkstationId ||
+    workstationId !== ownerWorkstationId ||
+    !deviceAuth.presentation?.ok ||
+    deviceAuth.presentation.kind !== "bearer" ||
+    deviceAuth.mode === "enforce" ||
+    deviceAuth.mode === "invalid"
+  ) {
+    return null;
+  }
   if (deviceAuth.code !== "device_not_found" && deviceAuth.code !== "device_credential_missing") {
     return null;
   }
@@ -2331,7 +2586,13 @@ async function authenticateOwnerDeviceIdentity(
   // require a true credential-authenticated owner.
   const legacy = new SharedSecretLinkAuthenticator({ secret: env.LINK_SHARED_SECRET });
   if (!legacy.authenticate(request, workstationId, Date.now()).ok) return null;
-  return { workstationId, deviceId: await lookupLegacyDeviceId(registry, workstationId), authSource: "legacy_secret" };
+  const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
+  return {
+    workstationId,
+    deviceId: await lookupLegacyDeviceId(registry, workstationId),
+    authSource: "legacy_secret",
+    isOwner: true,
+  };
 }
 
 /** Read-only: the registry device_id already recorded for a legacy workstation, else null. */

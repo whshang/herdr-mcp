@@ -1,6 +1,23 @@
+import {
+  extractDeviceAuthPresentation,
+  isAllowedRequestOrigin,
+  type DeviceAuthPresentation,
+} from "./auth.js";
 import { sha256Hex } from "./device-crypto.js";
+import { EMPTY_BODY_SHA256, sha256HexBytes } from "./device-ed25519.js";
 import { isDirectTokenId } from "./direct-token-crypto.js";
-import { executionFenceForDevice, isRoutableDevice, normalizeDeviceId, type DeviceExecutionFence, type DeviceRecord } from "./device-model.js";
+import { resolveDeviceAuthMode, type Env } from "./env.js";
+import { readBytesBounded, type BytesBodySource } from "./payload.js";
+import {
+  classifyDeviceAuthBinding,
+  executionFenceForDevice,
+  isRoutableDevice,
+  normalizeDeviceId,
+  type DeviceAuthBindingKind,
+  type DeviceAuthMethod,
+  type DeviceExecutionFence,
+  type DeviceRecord,
+} from "./device-model.js";
 import type { DeviceTailnetBinding } from "./device-registry-do.js";
 
 interface FetchStub {
@@ -11,32 +28,61 @@ export interface PairingSession {
   pairing_id: string;
   code: string;
   expires_at_ms: number;
+  transport_policy?: "any" | "direct_only";
 }
 
 export interface PairedDeviceCredential {
   device_id: string;
   workstation_id: string;
-  credential_id: string;
-  device_secret: string;
+  credential_id: string | null;
+  device_secret?: string;
   recovered_existing: boolean;
+  public_key_bound?: boolean;
+  public_key_fingerprint?: string;
+  auth_mode?: "ed25519";
+  transport_policy?: "any" | "direct_only";
 }
 
 export type DeviceCredentialAuthCode =
   | "device_not_found"
   | "device_credential_missing"
+  | "device_pubkey_only"
+  | "device_public_key_missing"
   | "device_revoked"
   | "device_suspended"
   | "link_auth_failed"
+  | "challenge_not_found"
+  | "challenge_expired"
+  | "challenge_host_mismatch"
+  | "challenge_purpose_mismatch"
+  | "challenge_workstation_mismatch"
+  | "ed25519_auth_disabled"
+  | "bearer_auth_disabled"
+  | "invalid_device_auth_mode"
   | "registry_corrupt"
   | "internal_error";
 
 export type DeviceCredentialAuthResult =
-  | { ok: true; device_id: string; credential_id: string }
+  | {
+      ok: true;
+      device_id: string;
+      credential_id: string | null;
+      auth_method?: DeviceAuthMethod;
+      matches_owner_workstation?: boolean;
+    }
   | { ok: false; code: DeviceCredentialAuthCode };
 
 export async function createPairingSession(
   registry: FetchStub,
-  input: { ttl_seconds?: number; name?: string; worker_context: string; require_empty_fleet?: boolean; recover_device_id?: string },
+  input: {
+    ttl_seconds?: number;
+    name?: string;
+    worker_context: string;
+    require_empty_fleet?: boolean;
+    recover_device_id?: string;
+    transport_policy?: "any" | "direct_only";
+    bound_host?: string;
+  },
 ): Promise<{ ok: true; pairing: PairingSession } | { ok: false; code: string; status: number }> {
   const response = await registry.fetch(new Request("https://registry.internal/internal/devices/pairings", {
     method: "POST",
@@ -56,14 +102,31 @@ export async function createPairingSession(
   }
   return {
     ok: true,
-    pairing: { pairing_id: body.pairing_id, code: body.code, expires_at_ms: body.expires_at_ms },
+    pairing: {
+      pairing_id: body.pairing_id,
+      code: body.code,
+      expires_at_ms: body.expires_at_ms,
+      ...(body.transport_policy === "any" || body.transport_policy === "direct_only"
+        ? { transport_policy: body.transport_policy }
+        : {}),
+    },
   };
 }
 
 export async function consumePairingSession(
   registry: FetchStub,
-  input: { pairing_id: string; code: string; name?: string; worker_context: string },
-): Promise<{ ok: true; credential: PairedDeviceCredential } | { ok: false; code: string; status: number }> {
+  input: {
+    pairing_id: string;
+    code: string;
+    name?: string;
+    worker_context: string;
+    via_relay?: boolean;
+    request_host?: string;
+    public_key?: string;
+    public_key_proof?: string;
+    enforce_direct_only?: boolean;
+  },
+): Promise<{ ok: true; credential: PairedDeviceCredential } | { ok: false; code: string; status: number; fallback_allowed?: boolean }> {
   const response = await registry.fetch(new Request("https://registry.internal/internal/devices/pairings/consume", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -75,9 +138,18 @@ export async function consumePairingSession(
       ok: false,
       code: isRecord(body) && typeof body.code === "string" ? body.code : "pairing_rejected",
       status: response.status,
+      ...(isRecord(body) && typeof body.fallback_allowed === "boolean" ? { fallback_allowed: body.fallback_allowed } : {}),
     };
   }
-  if (!isRecord(body) || body.ok !== true || typeof body.device_id !== "string" || typeof body.workstation_id !== "string" || typeof body.credential_id !== "string" || typeof body.device_secret !== "string" || (body.recovered_existing !== undefined && typeof body.recovered_existing !== "boolean")) {
+  if (
+    !isRecord(body)
+    || body.ok !== true
+    || typeof body.device_id !== "string"
+    || typeof body.workstation_id !== "string"
+    || (body.credential_id !== null && typeof body.credential_id !== "string")
+    || (body.device_secret !== undefined && typeof body.device_secret !== "string")
+    || (body.recovered_existing !== undefined && typeof body.recovered_existing !== "boolean")
+  ) {
     return { ok: false, code: "invalid_registry_response", status: 503 };
   }
   return {
@@ -86,8 +158,12 @@ export async function consumePairingSession(
       device_id: body.device_id,
       workstation_id: body.workstation_id,
       credential_id: body.credential_id,
-      device_secret: body.device_secret,
+      ...(typeof body.device_secret === "string" ? { device_secret: body.device_secret } : {}),
       recovered_existing: body.recovered_existing === true,
+      ...(body.public_key_bound === true ? { public_key_bound: true } : {}),
+      ...(typeof body.public_key_fingerprint === "string" ? { public_key_fingerprint: body.public_key_fingerprint } : {}),
+      ...(body.auth_mode === "ed25519" ? { auth_mode: "ed25519" } : {}),
+      ...(body.transport_policy === "any" || body.transport_policy === "direct_only" ? { transport_policy: body.transport_policy } : {}),
     },
   };
 }
@@ -127,41 +203,76 @@ export async function rebindRegisteredDeviceCredential(
   };
 }
 
+function mapRegistryAuthCode(code: unknown): DeviceCredentialAuthCode {
+  switch (code) {
+    case "device_not_found":
+    case "device_credential_missing":
+    case "device_pubkey_only":
+    case "device_public_key_missing":
+    case "device_revoked":
+    case "device_suspended":
+    case "link_auth_failed":
+    case "challenge_not_found":
+    case "challenge_expired":
+    case "challenge_host_mismatch":
+    case "challenge_purpose_mismatch":
+    case "challenge_workstation_mismatch":
+    case "registry_corrupt":
+      return code;
+    default:
+      return "internal_error";
+  }
+}
+
 export async function authenticateDeviceCredential(
   registry: FetchStub,
   workstationId: string,
   credential: string,
+  options?: { ownerWorkstationId?: string },
 ): Promise<DeviceCredentialAuthResult> {
   try {
     const verifier = await sha256Hex(credential);
     const response = await registry.fetch(new Request("https://registry.internal/internal/devices/authenticate", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ workstation_id: workstationId, credential_verifier_sha256: verifier }),
+      body: JSON.stringify({
+        workstation_id: workstationId,
+        credential_verifier_sha256: verifier,
+        ...(options?.ownerWorkstationId ? { owner_workstation_id: options.ownerWorkstationId } : {}),
+      }),
     }));
     const body: unknown = await response.json();
-    if (response.ok && isRecord(body) && body.ok === true && typeof body.device_id === "string" && typeof body.credential_id === "string") {
-      return { ok: true, device_id: body.device_id, credential_id: body.credential_id };
+    if (
+      response.ok
+      && isRecord(body)
+      && body.ok === true
+      && typeof body.device_id === "string"
+      && (body.credential_id === null || typeof body.credential_id === "string")
+    ) {
+      return {
+        ok: true,
+        device_id: body.device_id,
+        credential_id: body.credential_id,
+        auth_method: "bearer",
+        ...(typeof body.matches_owner_workstation === "boolean"
+          ? { matches_owner_workstation: body.matches_owner_workstation }
+          : {}),
+      };
     }
-    const code = isRecord(body) && typeof body.code === "string" ? body.code : "internal_error";
-    switch (code) {
-      case "device_not_found":
-      case "device_credential_missing":
-      case "device_revoked":
-      case "device_suspended":
-      case "link_auth_failed":
-      case "registry_corrupt":
-        return { ok: false, code };
-      default:
-        return { ok: false, code: "internal_error" };
-    }
+    return { ok: false, code: mapRegistryAuthCode(isRecord(body) ? body.code : undefined) };
   } catch {
     return { ok: false, code: "internal_error" };
   }
 }
 
 export type DeviceCredentialSyncAuthResult =
-  | { ok: true; device_id: string; credential_id: string; authorization: DeviceRecord["authorization"] }
+  | {
+      ok: true;
+      device_id: string;
+      credential_id: string | null;
+      authorization: DeviceRecord["authorization"];
+      auth_method?: DeviceAuthMethod;
+    }
   | { ok: false; code: DeviceCredentialAuthCode };
 
 /**
@@ -193,7 +304,7 @@ export async function authenticateDeviceCredentialForDirectSync(
       && isRecord(body)
       && body.ok === true
       && typeof body.device_id === "string"
-      && typeof body.credential_id === "string"
+      && (body.credential_id === null || typeof body.credential_id === "string")
       && (body.authorization === "active" || body.authorization === "suspended" || body.authorization === "revoked")
     ) {
       return {
@@ -201,22 +312,154 @@ export async function authenticateDeviceCredentialForDirectSync(
         device_id: body.device_id,
         credential_id: body.credential_id,
         authorization: body.authorization,
+        auth_method: "bearer",
       };
     }
-    const code = isRecord(body) && typeof body.code === "string" ? body.code : "internal_error";
-    switch (code) {
-      case "device_not_found":
-      case "device_credential_missing":
-      case "device_revoked":
-      case "device_suspended":
-      case "link_auth_failed":
-      case "registry_corrupt":
-        return { ok: false, code };
-      default:
-        return { ok: false, code: "internal_error" };
-    }
+    return { ok: false, code: mapRegistryAuthCode(isRecord(body) ? body.code : undefined) };
   } catch {
     return { ok: false, code: "internal_error" };
+  }
+}
+
+export async function authenticateDeviceEd25519(
+  registry: FetchStub,
+  input: {
+    workstationId: string;
+    challengeId: string;
+    signatureB64u: string;
+    requestHost: string;
+    requestMethod: string;
+    requestPath: string;
+    expectedPurpose: "authenticate" | "ws_link";
+    bodySha256: string;
+    allowInactive?: boolean;
+    ownerWorkstationId?: string;
+  },
+): Promise<DeviceCredentialSyncAuthResult | DeviceCredentialAuthResult> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/authenticate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        auth_scheme: "ed25519-v1",
+        workstation_id: input.workstationId,
+        challenge_id: input.challengeId,
+        signature_b64u: input.signatureB64u,
+        request_host: input.requestHost,
+        request_method: input.requestMethod,
+        request_path: input.requestPath,
+        expected_purpose: input.expectedPurpose,
+        body_sha256: input.bodySha256,
+        ...(input.allowInactive ? { allow_inactive: true } : {}),
+        ...(input.ownerWorkstationId ? { owner_workstation_id: input.ownerWorkstationId } : {}),
+      }),
+    }));
+    const body: unknown = await response.json();
+    if (
+      response.ok
+      && isRecord(body)
+      && body.ok === true
+      && typeof body.device_id === "string"
+      && (body.credential_id === null || typeof body.credential_id === "string")
+    ) {
+      if (input.allowInactive) {
+        if (body.authorization !== "active" && body.authorization !== "suspended" && body.authorization !== "revoked") {
+          return { ok: false, code: "internal_error" };
+        }
+        return {
+          ok: true,
+          device_id: body.device_id,
+          credential_id: body.credential_id,
+          authorization: body.authorization,
+          auth_method: "ed25519",
+        };
+      }
+      return {
+        ok: true,
+        device_id: body.device_id,
+        credential_id: body.credential_id,
+        auth_method: "ed25519",
+        ...(typeof body.matches_owner_workstation === "boolean"
+          ? { matches_owner_workstation: body.matches_owner_workstation }
+          : {}),
+      };
+    }
+    return { ok: false, code: mapRegistryAuthCode(isRecord(body) ? body.code : undefined) };
+  } catch {
+    return { ok: false, code: "internal_error" };
+  }
+}
+
+export async function issueAuthChallenge(
+  registry: FetchStub,
+  input: {
+    workstation_id: string;
+    bound_host: string;
+    purpose?: "authenticate" | "ws_link" | "self_claim";
+    ttl_seconds?: number;
+  },
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/challenges", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }));
+    const body: unknown = await response.json();
+    if (!isRecord(body)) return { status: 503, body: { ok: false, code: "invalid_registry_response" } };
+    return { status: response.status, body };
+  } catch {
+    return { status: 503, body: { ok: false, code: "device_registry_unavailable" } };
+  }
+}
+
+export async function selfClaimDevicePublicKey(
+  registry: FetchStub,
+  input: {
+    workstation_id: string;
+    credential: string;
+    challenge_id: string;
+    signature_b64u: string;
+    public_key: string;
+    request_host: string;
+    request_path: string;
+    body_sha256: string;
+  },
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  try {
+    const verifier = await sha256Hex(input.credential);
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/self-claim", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        workstation_id: input.workstation_id,
+        credential_verifier_sha256: verifier,
+        challenge_id: input.challenge_id,
+        signature_b64u: input.signature_b64u,
+        public_key: input.public_key,
+        request_host: input.request_host,
+        request_path: input.request_path,
+        body_sha256: input.body_sha256,
+      }),
+    }));
+    const body: unknown = await response.json();
+    if (!isRecord(body)) return { status: 503, body: { ok: false, code: "invalid_registry_response" } };
+    return { status: response.status, body };
+  } catch {
+    return { status: 503, body: { ok: false, code: "device_registry_unavailable" } };
+  }
+}
+
+export async function getDeviceAuthAudit(
+  registry: FetchStub,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/auth-audit"));
+    const body: unknown = await response.json();
+    if (!isRecord(body)) return { status: 503, body: { ok: false, code: "invalid_registry_response" } };
+    return { status: response.status, body };
+  } catch {
+    return { status: 503, body: { ok: false, code: "device_registry_unavailable" } };
   }
 }
 
@@ -603,6 +846,10 @@ export interface PublicDeviceSummary {
   reconnect_count: number;
   last_reconnect_crossed_recycle_threshold: boolean | null;
   active_requests: number;
+  auth_binding: DeviceAuthBindingKind;
+  public_key_fingerprint: string | null;
+  last_auth_method: DeviceAuthMethod | null;
+  last_auth_at_ms: number | null;
 }
 
 interface RegistryEnvelope {
@@ -854,6 +1101,14 @@ export async function listPublicDevices(
           ? status.lastReconnectCrossedRecycleThreshold
           : null,
       active_requests: nonNegativeInteger(status?.activeRequests),
+      auth_binding: classifyDeviceAuthBinding(device),
+      public_key_fingerprint: typeof device.public_key_fingerprint === "string" ? device.public_key_fingerprint : null,
+      last_auth_method: device.last_auth_method === "bearer" || device.last_auth_method === "ed25519"
+        ? device.last_auth_method
+        : null,
+      last_auth_at_ms: typeof device.last_auth_at_ms === "number" && Number.isSafeInteger(device.last_auth_at_ms)
+        ? device.last_auth_at_ms
+        : null,
     } satisfies PublicDeviceSummary;
   }));
 }
@@ -890,4 +1145,190 @@ export async function consumeDeviceUpgradeBridge(
   } catch {
     return { status: 503, body: { ok: false, code: "device_registry_unavailable" } };
   }
+}
+
+export type BoundedBodyAndJsonResult =
+  | { ok: true; bytes: Uint8Array; bodySha256: string; value: unknown }
+  | { ok: false; code: "payload_too_large" | "bad_request"; status: 413 | 400 };
+
+/**
+ * Read raw request bytes once, compute SHA-256 over exact wire bytes, and parse
+ * UTF-8 JSON (BLOCKER-2: prevents `request.clone()` crashes after body read).
+ */
+export async function readBodyBytesAndJsonBounded(
+  request: BytesBodySource,
+  maxBytes: number,
+): Promise<BoundedBodyAndJsonResult> {
+  const raw = await readBytesBounded(request, maxBytes);
+  if (!raw.ok) {
+    return {
+      ok: false,
+      code: raw.code === "payload_too_large" ? "payload_too_large" : "bad_request",
+      status: raw.code === "payload_too_large" ? 413 : 400,
+    };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(raw.bytes);
+  } catch {
+    return { ok: false, code: "bad_request", status: 400 };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    return { ok: false, code: "bad_request", status: 400 };
+  }
+  const bodySha256 = raw.bytes.byteLength === 0 ? EMPTY_BODY_SHA256 : await sha256HexBytes(raw.bytes);
+  return { ok: true, bytes: raw.bytes, bodySha256, value };
+}
+
+export async function computeEd25519RequestBodySha256(
+  request: Request,
+  maxBytes = 1024 * 1024,
+): Promise<{ ok: true; bodySha256: string } | { ok: false; code: "payload_too_large" | "bad_request"; status: 413 | 400 }> {
+  if (request.method === "GET" || request.method === "HEAD") {
+    return { ok: true, bodySha256: EMPTY_BODY_SHA256 };
+  }
+  const raw = await readBytesBounded(request.clone(), maxBytes);
+  if (!raw.ok) {
+    return {
+      ok: false,
+      code: raw.code === "payload_too_large" ? "payload_too_large" : "bad_request",
+      status: raw.code === "payload_too_large" ? 413 : 400,
+    };
+  }
+  const bodySha256 = raw.bytes.byteLength === 0 ? EMPTY_BODY_SHA256 : await sha256HexBytes(raw.bytes);
+  return { ok: true, bodySha256 };
+}
+
+export type ModeAwareDeviceAuthResult =
+  | {
+      ok: true;
+      device_id: string;
+      credential_id: string | null;
+      auth_method: DeviceAuthMethod;
+      authorization?: DeviceRecord["authorization"];
+      matches_owner_workstation?: boolean;
+      presentation: DeviceAuthPresentation;
+    }
+  | {
+      ok: false;
+      code: DeviceCredentialAuthCode | "challenge_origin_mismatch" | "payload_too_large" | "bad_request";
+      status: number;
+      presentation: DeviceAuthPresentation | null;
+      mode: "off" | "accept" | "enforce" | "invalid";
+    };
+
+export async function authenticateModeAwareDevice(
+  request: Request,
+  env: Pick<Env, "DEVICE_AUTH_MODE" | "DEVICE_REGISTRY_DO">,
+  options: {
+    workstationId: string;
+    expectedPurpose?: "authenticate" | "ws_link";
+    allowInactive?: boolean;
+    ownerWorkstationId?: string;
+    precomputedBodySha256?: string;
+  },
+): Promise<ModeAwareDeviceAuthResult> {
+  const modeRes = resolveDeviceAuthMode(env);
+  if (!modeRes.ok) {
+    return { ok: false, code: "invalid_device_auth_mode", status: 503, presentation: null, mode: "invalid" };
+  }
+  const mode = modeRes.mode;
+  const presentation = extractDeviceAuthPresentation(request);
+  if (!presentation.ok) {
+    return { ok: false, code: "link_auth_failed", status: 401, presentation, mode };
+  }
+
+  const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
+
+  if (presentation.kind === "ed25519") {
+    if (mode === "off") {
+      return { ok: false, code: "ed25519_auth_disabled", status: 401, presentation, mode };
+    }
+    const url = new URL(request.url);
+    const requestHost = url.hostname.toLowerCase();
+    if (!isAllowedRequestOrigin(request.headers.get("origin"), url, new Set([requestHost]))) {
+      return { ok: false, code: "challenge_origin_mismatch", status: 403, presentation, mode };
+    }
+    let bodySha256 = options.precomputedBodySha256;
+    if (bodySha256 === undefined) {
+      const hashed = await computeEd25519RequestBodySha256(request);
+      if (!hashed.ok) {
+        return { ok: false, code: hashed.code, status: hashed.status, presentation, mode };
+      }
+      bodySha256 = hashed.bodySha256;
+    }
+    const edAuth = await authenticateDeviceEd25519(registry, {
+      workstationId: options.workstationId,
+      challengeId: presentation.challengeId,
+      signatureB64u: presentation.signatureB64u,
+      requestHost,
+      requestMethod: request.method,
+      requestPath: `${url.pathname}${url.search}`,
+      expectedPurpose: options.expectedPurpose ?? "authenticate",
+      bodySha256,
+      allowInactive: options.allowInactive,
+      ownerWorkstationId: options.ownerWorkstationId,
+    });
+    if (!edAuth.ok) {
+      const status = edAuth.code === "device_revoked" || edAuth.code === "device_suspended" ? 403 : 401;
+      return { ok: false, code: edAuth.code, status, presentation, mode };
+    }
+    return {
+      ok: true,
+      device_id: edAuth.device_id,
+      credential_id: edAuth.credential_id,
+      auth_method: "ed25519",
+      ...("authorization" in edAuth ? { authorization: edAuth.authorization } : {}),
+      ...("matches_owner_workstation" in edAuth ? { matches_owner_workstation: edAuth.matches_owner_workstation } : {}),
+      presentation,
+    };
+  }
+
+  // Bearer presentation
+  if (mode === "enforce") {
+    return { ok: false, code: "bearer_auth_disabled", status: 401, presentation, mode };
+  }
+  if (options.allowInactive) {
+    const syncAuth = await authenticateDeviceCredentialForDirectSync(
+      registry,
+      options.workstationId,
+      presentation.credential,
+    );
+    if (!syncAuth.ok) {
+      const status = syncAuth.code === "device_revoked" || syncAuth.code === "device_suspended" ? 403 : 401;
+      return { ok: false, code: syncAuth.code, status, presentation, mode };
+    }
+    return {
+      ok: true,
+      device_id: syncAuth.device_id,
+      credential_id: syncAuth.credential_id,
+      auth_method: "bearer",
+      authorization: syncAuth.authorization,
+      presentation,
+    };
+  }
+
+  const bearerAuth = await authenticateDeviceCredential(
+    registry,
+    options.workstationId,
+    presentation.credential,
+    options.ownerWorkstationId ? { ownerWorkstationId: options.ownerWorkstationId } : undefined,
+  );
+  if (!bearerAuth.ok) {
+    const status = bearerAuth.code === "device_revoked" || bearerAuth.code === "device_suspended" ? 403 : 401;
+    return { ok: false, code: bearerAuth.code, status, presentation, mode };
+  }
+  return {
+    ok: true,
+    device_id: bearerAuth.device_id,
+    credential_id: bearerAuth.credential_id,
+    auth_method: "bearer",
+    ...(bearerAuth.matches_owner_workstation !== undefined
+      ? { matches_owner_workstation: bearerAuth.matches_owner_workstation }
+      : {}),
+    presentation,
+  };
 }

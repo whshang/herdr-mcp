@@ -83,4 +83,31 @@ export interface Env {
    * missing, empty, or any other value fails closed (disabled).
    */
   CROSS_DEVICE_GRANT_ENABLED?: string;
+  /**
+   * Pair-Ed25519 device authentication rollout mode:
+   *  - "off": legacy bearer-only (`devsec_` + DEFAULT_WORKSTATION_ID)
+   *  - "accept": dual-track (default when unset/empty; accepts both bearer and Ed25519)
+   *  - "enforce": Ed25519-only for devices (rejects device bearer & LINK_SHARED_SECRET)
+   * Any other non-empty value fails closed.
+   */
+  DEVICE_AUTH_MODE?: string;
+}
+
+export type DeviceAuthMode = "off" | "accept" | "enforce";
+
+export type DeviceAuthModeResolution =
+  | { ok: true; mode: DeviceAuthMode }
+  | { ok: false; code: "invalid_device_auth_mode" };
+
+export function resolveDeviceAuthMode(
+  env: Pick<Env, "DEVICE_AUTH_MODE">,
+): DeviceAuthModeResolution {
+  const raw = env.DEVICE_AUTH_MODE;
+  if (raw === undefined) return { ok: true, mode: "accept" };
+  const normalized = raw.trim();
+  if (normalized === "") return { ok: true, mode: "accept" };
+  if (normalized === "off" || normalized === "accept" || normalized === "enforce") {
+    return { ok: true, mode: normalized };
+  }
+  return { ok: false, code: "invalid_device_auth_mode" };
 }
