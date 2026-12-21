@@ -63,6 +63,12 @@ pub(crate) const TAILNET_PRIVATE_REVOCATION_SYNC_PATH: &str = "/internal/tailnet
 /// verified tailnet listener/revocation state before calling Edge
 /// `POST /devices/tailnet-binding` or on-demand refresh (DG-1 option B).
 pub(crate) const TAILNET_PRIVATE_STATE_PATH: &str = "/internal/tailnet/state";
+pub(crate) const CROSS_DEVICE_PRIVATE_DEVICES_PATH: &str = "/internal/cross-device/devices";
+pub(crate) const CROSS_DEVICE_PRIVATE_RPC_PATH: &str = "/internal/cross-device/rpc";
+pub(crate) const CROSS_DEVICE_PRIVATE_ATTACH_PATH: &str = "/internal/cross-device/attach-endpoint";
+
+pub(crate) type CrossDevicePoolSlot =
+    Arc<RwLock<Option<Arc<crate::cross_device_pool::CrossDevicePool>>>>;
 const RUNTIME_GENERATION_HEADER: &str = "x-herdr-runtime-generation";
 /// 1.2 S0: correlation id for one forwarded runtime request. The link copies the
 /// Edge frame's `request_id` here; the runtime echoes it in the result envelope
@@ -418,6 +424,7 @@ pub(crate) struct PreparedCandidateServer {
     pub(crate) runtime_token: String,
     pub(crate) runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
     pub(crate) mcp_success_count: Arc<AtomicU64>,
+    pub(crate) cross_device_pool: CrossDevicePoolSlot,
     #[cfg(target_os = "macos")]
     pub(crate) state_store: Arc<Mutex<StateStore>>,
     #[cfg(target_os = "macos")]
@@ -646,6 +653,7 @@ async fn prepare_candidate_server_with_store(
         (None, None)
     };
 
+    let cross_device_pool: CrossDevicePoolSlot = Arc::new(RwLock::new(None));
     let tailnet_private_state = TailnetPrivateState {
         bearer_token: state.bearer_token.clone(),
         listen_port: state.listen_port,
@@ -657,6 +665,7 @@ async fn prepare_candidate_server_with_store(
         tailnet_status: tailnet_status.clone(),
         tailnet_admission,
         host_status: state.host_status.clone(),
+        cross_device_pool: cross_device_pool.clone(),
     };
     let app = loopback_candidate_router(state.clone(), tailnet_private_state);
 
@@ -690,6 +699,7 @@ async fn prepare_candidate_server_with_store(
         runtime_token: token,
         runtime_backend,
         mcp_success_count,
+        cross_device_pool,
         #[cfg(target_os = "macos")]
         state_store: state.state_store,
         #[cfg(target_os = "macos")]
@@ -860,12 +870,13 @@ pub(crate) struct TailnetPrivateState {
     pub(crate) tailnet_status: Arc<RwLock<tailnet::TailnetRuntimeStatus>>,
     pub(crate) tailnet_admission: Option<Arc<crate::tailnet_auth::TailnetAdmissionState>>,
     pub(crate) host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
+    pub(crate) cross_device_pool: CrossDevicePoolSlot,
 }
 
 /// Router served ONLY on the loopback TCP listener (`127.0.0.1:<runtime_port>`).
 /// Merges the standard candidate routes with the loopback-private tailnet sync
 /// routes so trusted Unix extension IPC (`candidate_router`) and `tailnet_router`
-/// never expose `/internal/tailnet/*`.
+/// never expose `/internal/tailnet/*` or `/internal/cross-device/*`.
 fn loopback_candidate_router(state: AppState, tailnet_private: TailnetPrivateState) -> Router {
     candidate_router(state).merge(tailnet_private_router(tailnet_private))
 }
@@ -878,6 +889,18 @@ fn tailnet_private_router(private_state: TailnetPrivateState) -> Router {
         )
         .route(TAILNET_PRIVATE_STATE_PATH, get(get_internal_tailnet_state))
         .route("/internal/tcc/verify", post(post_internal_tcc_verify))
+        .route(
+            CROSS_DEVICE_PRIVATE_DEVICES_PATH,
+            get(get_internal_cross_device_devices),
+        )
+        .route(
+            CROSS_DEVICE_PRIVATE_RPC_PATH,
+            post(post_internal_cross_device_rpc),
+        )
+        .route(
+            CROSS_DEVICE_PRIVATE_ATTACH_PATH,
+            post(post_internal_cross_device_attach_endpoint),
+        )
         .with_state(private_state)
 }
 
@@ -1089,6 +1112,455 @@ async fn verify_tailnet_private_entry_request(
         ));
     }
     None
+}
+
+async fn verify_cross_device_loopback_request(
+    state: &TailnetPrivateState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> Option<Response> {
+    match verify_http_admission(&state.runtime_backend, &state.admitted_config).await {
+        Ok(()) => {}
+        Err(HttpAdmissionError::Overloaded(message)) => {
+            return Some(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "ok": false,
+                    "code": "backend_admission_overloaded",
+                    "retryable": true,
+                    "delivery_state": "not_delivered",
+                    "error": message,
+                }),
+            ));
+        }
+        Err(HttpAdmissionError::ConfigDrift(message)) => {
+            return Some(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "ok": false,
+                    "code": "backend_admission_failed",
+                    "retryable": false,
+                    "delivery_state": "not_delivered",
+                    "error": message,
+                }),
+            ));
+        }
+    }
+    let Some(peer) = peer_addr else {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "cross_device_loopback_only",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device daemon pool requires a loopback TCP peer",
+            }),
+        ));
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "cross_device_loopback_only",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device daemon pool requires a loopback TCP peer",
+            }),
+        ));
+    }
+    if !is_loopback_host_header(headers, state.listen_port) {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "cross_device_loopback_forbidden",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device daemon pool requires a loopback Host header matching the listening port",
+            }),
+        ));
+    }
+    if headers.contains_key(ORIGIN)
+        || headers.contains_key(TRANSPORT_HEADER)
+        || headers
+            .keys()
+            .any(|name| name.as_str().starts_with("x-herdr-edge-"))
+    {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "code": "cross_device_loopback_forbidden",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device daemon pool refuses Origin, relay, and Edge forwarding headers",
+            }),
+        ));
+    }
+    if headers.contains_key(AUTHORIZATION)
+        && !strict_single_bearer_authorized(headers, &state.bearer_token)
+    {
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({
+                "ok": false,
+                "code": "unauthorized",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "invalid Authorization bearer token",
+            }),
+        ));
+    }
+    for (header_name, expected_actual, label) in [
+        (
+            EXPECTED_INSTANCE_HEADER,
+            Some(state.instance_label.as_str()),
+            "Runtime instance",
+        ),
+        (
+            EXPECTED_RUNTIME_GENERATION_HEADER,
+            state.runtime_generation.as_deref(),
+            "Runtime generation",
+        ),
+        (
+            crate::cross_device_pool::EXPECTED_DEVICE_ID_HEADER,
+            state.local_device_id.as_deref(),
+            "Runtime device_id",
+        ),
+    ] {
+        let expected = match expected_identity_header(headers, header_name) {
+            Ok(value) => value,
+            Err(message) => {
+                return Some(json_response(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "ok": false,
+                        "code": "runtime_identity_mismatch",
+                        "delivery_state": "not_delivered",
+                        "retryable": false,
+                        "error": message,
+                    }),
+                ));
+            }
+        };
+        if let Some(expected_val) = expected
+            && expected_actual != Some(expected_val)
+        {
+            return Some(json_response(
+                StatusCode::CONFLICT,
+                &json!({
+                    "ok": false,
+                    "code": "runtime_identity_mismatch",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "error": format!("{label} mismatch"),
+                }),
+            ));
+        }
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+struct CrossDeviceDevicesQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrossDeviceRpcBody {
+    target_device_id: String,
+    request: Value,
+    request_id: Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrossDeviceAttachEndpointBody {
+    target_device_id: String,
+}
+
+async fn get_internal_cross_device_devices(
+    State(state): State<TailnetPrivateState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<CrossDeviceDevicesQuery>,
+) -> Response {
+    if let Some(response) = verify_cross_device_loopback_request(&state, &headers, peer_addr).await
+    {
+        return response;
+    }
+    let Some(pool) = state
+        .cross_device_pool
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "code": "cross_device_pool_unavailable",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device pool is not configured on this daemon",
+            }),
+        );
+    };
+    let force_refresh = matches!(
+        query.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let source_device_id = pool.source_device_id();
+    let result = tokio::task::spawn_blocking(move || pool.inventory(force_refresh)).await;
+    match result {
+        Ok(Ok((inventory, cached))) => json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "source_device_id": source_device_id,
+                "cached": cached,
+                "inventory": inventory,
+            }),
+        ),
+        Ok(Err(err)) => json_response(
+            StatusCode::BAD_GATEWAY,
+            &json!({
+                "ok": false,
+                "code": err.code,
+                "message": err.message,
+                "delivery_state": err.delivery_state,
+                "retryable": err.retryable,
+                "fallback_allowed": false,
+            }),
+        ),
+        Err(join_err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "ok": false,
+                "code": "transport_error",
+                "message": format!("inventory worker failed: {join_err}"),
+                "delivery_state": "not_delivered",
+                "retryable": false,
+            }),
+        ),
+    }
+}
+
+async fn post_internal_cross_device_rpc(
+    State(state): State<TailnetPrivateState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = verify_cross_device_loopback_request(&state, &headers, peer_addr).await
+    {
+        return response;
+    }
+    if body.len() > 16 * 1024 * 1024 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({
+                "ok": false,
+                "code": "invalid_params",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device rpc payload exceeds 16 MiB cap",
+            }),
+        );
+    }
+    let parsed: CrossDeviceRpcBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "error": "invalid cross-device rpc body",
+                }),
+            );
+        }
+    };
+    let Ok(target_device_id) = crate::config::normalize_device_id(&parsed.target_device_id) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "ok": false,
+                "code": "invalid_params",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "invalid target_device_id",
+            }),
+        );
+    };
+    let Some(pool) = state
+        .cross_device_pool
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "code": "cross_device_pool_unavailable",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device pool is not configured on this daemon",
+            }),
+        );
+    };
+    let request = parsed.request;
+    let request_id = parsed.request_id;
+    let result = tokio::task::spawn_blocking(move || {
+        pool.dispatch_rpc(&target_device_id, &request, &request_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(outcome)) => json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "response": outcome.response,
+                "route": {
+                    "transport": outcome.route.transport.as_str(),
+                    "fallback_from_tailnet": outcome.route.fallback_from_tailnet,
+                    "peer_instance": outcome.route.peer_instance,
+                    "peer_runtime_generation": outcome.route.peer_runtime_generation,
+                },
+            }),
+        ),
+        Ok(Err(err)) => json_response(
+            StatusCode::BAD_GATEWAY,
+            &json!({
+                "ok": false,
+                "code": err.code,
+                "message": err.message,
+                "delivery_state": err.delivery_state,
+                "retryable": err.retryable,
+                "fallback_allowed": false,
+            }),
+        ),
+        Err(join_err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "ok": false,
+                "code": "delivery_unknown",
+                "message": format!("rpc worker failed: {join_err}"),
+                "delivery_state": "unknown",
+                "retryable": false,
+                "fallback_allowed": false,
+            }),
+        ),
+    }
+}
+
+async fn post_internal_cross_device_attach_endpoint(
+    State(state): State<TailnetPrivateState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = verify_cross_device_loopback_request(&state, &headers, peer_addr).await
+    {
+        return response;
+    }
+    if body.len() > 4096 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({
+                "ok": false,
+                "code": "invalid_params",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "attach-endpoint payload exceeds 4 KiB cap",
+            }),
+        );
+    }
+    let parsed: CrossDeviceAttachEndpointBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "error": "invalid attach-endpoint body",
+                }),
+            );
+        }
+    };
+    let Ok(target_device_id) = crate::config::normalize_device_id(&parsed.target_device_id) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "ok": false,
+                "code": "invalid_params",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "invalid target_device_id",
+            }),
+        );
+    };
+    let Some(pool) = state
+        .cross_device_pool
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "code": "cross_device_pool_unavailable",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "error": "cross-device pool is not configured on this daemon",
+            }),
+        );
+    };
+    let result =
+        tokio::task::spawn_blocking(move || pool.acquire_attach_endpoint(&target_device_id)).await;
+    match result {
+        Ok(Ok(ep)) => json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "dial_addr": ep.dial_addr,
+                "canonical_host": ep.canonical_host,
+                "direct_token": ep.direct_token(),
+            }),
+        ),
+        Ok(Err(err)) => json_response(
+            StatusCode::BAD_GATEWAY,
+            &json!({
+                "ok": false,
+                "code": err.code,
+                "message": err.message,
+                "delivery_state": err.delivery_state,
+                "retryable": err.retryable,
+                "fallback_allowed": false,
+            }),
+        ),
+        Err(join_err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "ok": false,
+                "code": "transport_error",
+                "message": format!("attach-endpoint worker failed: {join_err}"),
+                "delivery_state": "not_delivered",
+                "retryable": false,
+            }),
+        ),
+    }
 }
 
 async fn post_internal_tailnet_revocation_sync(
@@ -5939,6 +6411,7 @@ impl IsolatedTailnetRuntimeForSyncTest {
             tailnet_status: tailnet_status.clone(),
             tailnet_admission: Some(admission.clone()),
             host_status: None,
+            cross_device_pool: Arc::new(RwLock::new(None)),
         };
         let loopback_app = loopback_candidate_router(app_state.clone(), tailnet_private_state);
         let loopback_task = tokio::spawn(async move {
@@ -20594,5 +21067,163 @@ mod tests {
             Some("git:abc123".to_owned()),
             "empty roots stay filtered out"
         );
+    }
+
+    #[tokio::test]
+    async fn cross_device_private_routes_enforce_loopback_isolation_and_identity_fence() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-cross-dev-iso-{}-{}",
+            std::process::id(),
+            crate::cross_device_pool::generate_hm_client_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime_token = "loopback-secret-token";
+        let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(&dir, "state").unwrap()));
+        let app_state = AppState {
+            client: HerdrClient::new(dir.join("missing-herdr.sock")),
+            cache: Arc::new(EventCache::detached()),
+            exec: ExecRegistry::new(dir.join("exec")).unwrap(),
+            prompt: PromptRegistry::with_store(state_store.clone()),
+            skill: SkillService::new(),
+            state_store,
+            sessions: SessionRegistry::default(),
+            activity: McpActivityRegistry::default(),
+            bearer_token: Arc::<[u8]>::from(runtime_token.as_bytes().to_vec()),
+            trusted_extension_ipc: false,
+            listen_port: 8772,
+            runtime_generation: Some("rust-test-gen".to_owned()),
+            local_device_id: Some("dev_01J9Z000000000000000000001".to_owned()),
+            browser_actuation: BrowserActuationBroker::default(),
+            browser_mutation_gate: Arc::new(RwLock::new(())),
+            browser_mutation_admission: Arc::new(BrowserMutationAdmission::default()),
+            runtime_backend: crate::test_env::tui_backend_selection(),
+            admitted_config: crate::test_env::pinned_tui_admission(&dir),
+            tailnet_status: Arc::new(RwLock::new(tailnet::TailnetRuntimeStatus::disabled())),
+            host_status: None,
+            mcp_success_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            dispatch_hang_gate: None,
+        };
+        let private_state = TailnetPrivateState {
+            bearer_token: app_state.bearer_token.clone(),
+            listen_port: 8772,
+            runtime_generation: app_state.runtime_generation.clone(),
+            instance_label: "default".to_owned(),
+            local_device_id: app_state.local_device_id.clone(),
+            runtime_backend: app_state.runtime_backend.clone(),
+            admitted_config: app_state.admitted_config.clone(),
+            tailnet_status: app_state.tailnet_status.clone(),
+            tailnet_admission: None,
+            host_status: None,
+            cross_device_pool: Arc::new(RwLock::new(None)),
+        };
+
+        // 1. Trusted Unix extension IPC (`candidate_router`) must NOT expose `/internal/cross-device/*`.
+        let mut ext_state = app_state.clone();
+        ext_state.trusted_extension_ipc = true;
+        let ext_resp = candidate_router(ext_state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_resp.status(), StatusCode::NOT_FOUND);
+
+        let router = loopback_candidate_router(app_state, private_state);
+
+        // 2. Missing ConnectInfo (non-TCP / IPC) -> 403 cross_device_loopback_only.
+        let no_peer = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
+                    .header("host", "127.0.0.1:8772")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_peer.status(), StatusCode::FORBIDDEN);
+
+        // 3. Non-loopback peer -> 403.
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
+            .header("host", "127.0.0.1:8772")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([100, 64, 0, 9], 50000))));
+        let non_loopback = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(non_loopback.status(), StatusCode::FORBIDDEN);
+
+        // 4. Loopback peer + Origin header -> 403.
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header("origin", "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50001))));
+        let with_origin = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(with_origin.status(), StatusCode::FORBIDDEN);
+
+        // 5. Loopback peer + wrong bearer -> 401.
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header("authorization", "Bearer wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50002))));
+        let bad_auth = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Loopback peer + mismatched device_id fence -> 409 not_delivered.
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header(
+                crate::cross_device_pool::EXPECTED_DEVICE_ID_HEADER,
+                "dev_01J9Z000000000000000000099",
+            )
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50003))));
+        let fence_mismatch = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(fence_mismatch.status(), StatusCode::CONFLICT);
+
+        // 7. Loopback peer + matching fence + unconfigured pool -> 503 cross_device_pool_unavailable.
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header("x-herdr-expected-instance", "default")
+            .header(
+                crate::cross_device_pool::EXPECTED_DEVICE_ID_HEADER,
+                "dev_01J9Z000000000000000000001",
+            )
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50004))));
+        let pool_missing = router.oneshot(req).await.unwrap();
+        assert_eq!(pool_missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

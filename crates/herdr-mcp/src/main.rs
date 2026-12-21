@@ -18,6 +18,7 @@ mod contract;
 mod core_terminal;
 mod core_topology;
 mod credential_store;
+mod cross_device_pool;
 mod dev;
 mod device_auth;
 mod device_name;
