@@ -1,8 +1,8 @@
 # 端末チャネルと単体動作モード
 
-*herdr-mcp 1.6.0 は特定のターミナルに依存しない汎用サービスです。単体で導入・実行でき、組み込み `pty`・Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux を誠実な結果グレード付きで統合します。*
+*herdr-mcp 1.7.0 は特定のターミナルに依存しない汎用サービスです。単体で導入・実行でき、組み込み `pty`・Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux を誠実な結果グレード付きで統合します。*
 
-> **バージョン注記:** Cargo パッケージバージョンは `1.6.0` です。本ページに記載の技術仕様はすべて現在の `main` ソースコードで確認済みです（`crates/herdr-mcp/src/terminal_router.rs` の `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs`、`crates/herdr-mcp/src/runtime_adapter.rs`）。
+> **バージョン注記:** Cargo パッケージバージョンは `1.7.0` です。本ページに記載の技術仕様はすべて現在の `main` ソースコードで確認済みです（`crates/herdr-mcp/src/terminal_router.rs` の `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs`、`crates/herdr-mcp/src/runtime_adapter.rs`）。
 
 ## 単体汎用サービス：`runtime.backend` と `workspace_roots`
 

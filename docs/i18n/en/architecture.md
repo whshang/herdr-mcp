@@ -43,7 +43,7 @@ Exposing a local MCP HTTP port directly pushes TLS, dynamic DNS, NAT traversal, 
 
 ## 18 Public Tools & the `herdr_call` Extension Plane
 
-The workstation Runtime Execution Contract is **epoch 6 / 18 tools**, and the first-party DEV/PROD public Edge contract is **epoch 8 / 19 actions** (including Edge-local `herdr_devices`). Frozen epoch `5` / `4` / `2` remain bounded compatibility/rollback baselines, while epoch `3` stays historical / non-DEV-PROD baseline.
+The workstation Runtime Execution Contract is **epoch 7 / 18 tools**, and the first-party DEV/PROD public Edge contract is **epoch 8 / 19 actions** (including Edge-local `herdr_devices`). Frozen epoch `6` / `5` / `4` / `2` remain bounded compatibility/rollback baselines, while epoch `3` stays historical / non-DEV-PROD baseline.
 
 | Category | Public tools | Standalone `none` mode |
 | --- | --- | --- |

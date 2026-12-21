@@ -58,7 +58,7 @@ herdr-mcp network repair
 herdr-mcp mcp-stdio [--print-config]
 herdr-mcp permissions <status [--json]|grant|setup [--upgrade-broker]|verify>
 herdr-mcp update [check|apply [--with-worker|--force]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]
-herdr-mcp worker <bootstrap|pair|enroll|credential-repair|connect|update>
+herdr-mcp worker <bootstrap|pair|self-claim|enroll|credential-repair|connect|update>
 herdr-mcp profile check --file ./workstation-profile.json
 herdr-mcp instance list
 herdr-mcp instance reap <name> --confirm
@@ -71,7 +71,7 @@ herdr-mcp uninstall
 - **`update` / `update apply`**: Runtime-only, provenance-verified upgrade. Prints progress to stderr and JSON to stdout. When the configured Worker's `edgeVersion` lags, it exits 0 with `worker_update_required` and `next_action: herdr-mcp worker update` (only `update apply --with-worker` in an interactive TTY chains Worker update). `update apply --force` overrides idempotency/channel guards explicitly; `update cleanup-major-backup [--confirm]` archives a major-upgrade backup; `update repair` archives an incompatible newer update store.
 - **`update major-apply` / `major-rollback`**: Explicit schema-transition primitives with private binary + SQLite backups (refused inside managed `herdr_exec` sessions).
 - **`update auto`**: Scheduled daily auto-update on the default macOS PROD + Stable instance (`dev.herdr-mcp.auto-update`). Skips downgrades cleanly with `auto_update_skipped`.
-- **`worker update` / `enroll`**: Reconciles an existing fleet Worker in place without changing public OAuth origin, DNS, or Connectors. `worker enroll --on <machine>` probes remote support and delivers pairing credentials over `hc` stdin.
+- **`worker update` / `enroll` / `self-claim`**: Reconciles an existing fleet Worker in place without changing public OAuth origin, DNS, or Connectors. `worker enroll --on <machine>` probes remote support and delivers pairing credentials over `hc` stdin. `worker self-claim` binds an Ed25519 keypair to the current enrolled device without re-pairing, and `--direct-only` on `worker pair` / `enroll` / `connect` enforces a 10-minute direct-only Ed25519 pairing window (mutually exclusive with `--pairing-via-relay`).
 - **`profile check --file`**: Read-only portability/drift check (`schema_version: 1`, `secrets_policy: "reauthorize"`); run `herdr-mcp scan --probe` if capability inventory is missing.
 - **`reinstall` / `uninstall`**: On macOS, `reinstall` repairs the managed service while keeping config/credentials, and `uninstall` removes owned runtime/config state (arming an update-fence tombstone) while preserving `herdr`, extension state, Cloudflare resources, Keychain, and TCC. On Linux, repair uses `herdr-mcp install` and removal uses `herdr-mcp service uninstall`.
 - **`mcp-stdio` / `network repair`**: `mcp-stdio` exposes a local stdio MCP shim (`--print-config` outputs client config); `network repair` diagnoses and repairs local network/DNS routing state.
@@ -154,7 +154,7 @@ The scan combines `agent.list`, `server.agent_manifests`, and `herdr agent start
 
 ### Dynamic planning advice for the Web planner
 
-The current workstation Runtime Execution Contract is epoch 6 / 18 tools and the public Edge contract is epoch 8 / 19 actions. The progressive `herdr_skill` bootstrap advertises a read-only local method routed through `herdr_call`:
+The current workstation Runtime Execution Contract is epoch 7 / 18 tools and the public Edge contract is epoch 8 / 19 actions. The progressive `herdr_skill` bootstrap advertises a read-only local method routed through `herdr_call`:
 
 ```text
 herdr_call(

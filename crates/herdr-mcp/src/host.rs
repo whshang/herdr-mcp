@@ -1641,6 +1641,24 @@ async fn supervise_link_task(
     escalation_tx: watch::Sender<Option<HostEscalation>>,
     #[cfg(test)] mut attempt_factory_override: Option<LinkAttemptFactory>,
 ) {
+    #[cfg(test)]
+    let should_run_startup_self_claim = attempt_factory_override.is_none();
+    #[cfg(not(test))]
+    let should_run_startup_self_claim = true;
+    if should_run_startup_self_claim
+        && link_config.device_auth.bearer_secret().is_some()
+        && link_config.device_auth.ed25519_keypair().is_none()
+    {
+        // Best-effort non-blocking OS thread: never await `tokio::task::spawn_blocking`
+        // here so Link startup remains immune to blocking-pool saturation.
+        let claim_dir = lock_dir.clone();
+        let mut claim_cfg = link_config.clone();
+        let _ = std::thread::Builder::new()
+            .name("herdr-self-claim".to_owned())
+            .spawn(move || {
+                crate::link::run::maybe_self_claim_on_startup_in(&claim_dir, &mut claim_cfg);
+            });
+    }
     let status_for_events = host_status.clone();
     let edge_probe_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EDGE_PROBES));
     let direct_recovery_semaphore = crate::link::io_loop::new_direct_recovery_semaphore();

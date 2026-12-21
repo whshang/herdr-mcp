@@ -192,6 +192,7 @@ pub enum WorkerCommand {
         ttl_seconds: u64,
         name: Option<String>,
         recover_device_id: Option<String>,
+        direct_only: bool,
     },
     Enroll {
         machine: String,
@@ -199,6 +200,7 @@ pub enum WorkerCommand {
         name: Option<String>,
         recover_device_id: Option<String>,
         pairing_via_relay: bool,
+        direct_only: bool,
         isolated_config_dir: Option<std::path::PathBuf>,
         remote_binary: Option<std::path::PathBuf>,
     },
@@ -207,7 +209,11 @@ pub enum WorkerCommand {
         pairing_stdin: bool,
         name: Option<String>,
         pairing_via_relay: bool,
+        direct_only: bool,
         isolated_config_dir: Option<std::path::PathBuf>,
+    },
+    SelfClaim {
+        json: bool,
     },
     Rename {
         name: String,
@@ -2132,14 +2138,15 @@ fn parse_worker(args: &[String]) -> Result<Command, String> {
         Some("pair") => parse_worker_pair(&args[1..]),
         Some("enroll") => parse_worker_enroll(&args[1..]),
         Some("connect") => parse_worker_connect(&args[1..]),
+        Some("self-claim") => parse_worker_self_claim(&args[1..]),
         Some("rename") => parse_worker_rename(&args[1..]),
         Some("revoke") => parse_worker_revoke(&args[1..]),
         Some("credential-repair") => parse_worker_credential_repair(&args[1..]),
         Some(value) => Err(format!(
-            "unknown worker command '{value}' (expected list, bootstrap, update, pair, enroll, connect, rename, revoke, or credential-repair)"
+            "unknown worker command '{value}' (expected list, bootstrap, update, pair, enroll, connect, self-claim, rename, revoke, or credential-repair)"
         )),
         None => Err(
-            "worker requires list, bootstrap, update, pair, enroll, connect, rename, revoke, or credential-repair"
+            "worker requires list, bootstrap, update, pair, enroll, connect, self-claim, rename, revoke, or credential-repair"
                 .to_owned(),
         ),
     }
@@ -2982,6 +2989,7 @@ fn parse_worker_pair(args: &[String]) -> Result<Command, String> {
     let mut ttl_seconds = 600_u64;
     let mut name = None;
     let mut recover_device_id = None;
+    let mut direct_only = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -3014,6 +3022,10 @@ fn parse_worker_pair(args: &[String]) -> Result<Command, String> {
                 recover_device_id = Some(crate::config::normalize_device_id(value)?);
                 index += 2;
             }
+            "--direct-only" => {
+                direct_only = true;
+                index += 1;
+            }
             "--code" | "--pin" => {
                 return Err(
                     "pairing codes are never accepted on argv; the new device enters the code interactively"
@@ -3035,6 +3047,7 @@ fn parse_worker_pair(args: &[String]) -> Result<Command, String> {
         ttl_seconds,
         name,
         recover_device_id,
+        direct_only,
     }))
 }
 
@@ -3074,6 +3087,7 @@ fn parse_worker_enroll(args: &[String]) -> Result<Command, String> {
     let mut name = None;
     let mut recover_device_id = None;
     let mut pairing_via_relay = false;
+    let mut direct_only = false;
     let mut isolated_config_dir = None;
     let mut remote_binary = None;
     let mut index = 0;
@@ -3120,6 +3134,10 @@ fn parse_worker_enroll(args: &[String]) -> Result<Command, String> {
             }
             "--pairing-via-relay" => {
                 pairing_via_relay = true;
+                index += 1;
+            }
+            "--direct-only" => {
+                direct_only = true;
                 index += 1;
             }
             "--isolated-config-dir" => {
@@ -3183,12 +3201,18 @@ fn parse_worker_enroll(args: &[String]) -> Result<Command, String> {
             }
         }
     }
+    if direct_only && pairing_via_relay {
+        return Err(
+            "worker enroll --direct-only cannot be combined with --pairing-via-relay".to_owned(),
+        );
+    }
     Ok(Command::Worker(WorkerCommand::Enroll {
         machine: machine.ok_or_else(|| "worker enroll requires --on <machine>".to_owned())?,
         ttl_seconds,
         name,
         recover_device_id,
         pairing_via_relay,
+        direct_only,
         isolated_config_dir,
         remote_binary,
     }))
@@ -3199,6 +3223,7 @@ fn parse_worker_connect(args: &[String]) -> Result<Command, String> {
     let mut pairing_stdin = false;
     let mut name = None;
     let mut pairing_via_relay = false;
+    let mut direct_only = false;
     let mut isolated_config_dir = None;
     let mut index = 0;
     while index < args.len() {
@@ -3219,6 +3244,10 @@ fn parse_worker_connect(args: &[String]) -> Result<Command, String> {
             }
             "--pairing-via-relay" => {
                 pairing_via_relay = true;
+                index += 1;
+            }
+            "--direct-only" => {
+                direct_only = true;
                 index += 1;
             }
             "--isolated-config-dir" => {
@@ -3267,6 +3296,11 @@ fn parse_worker_connect(args: &[String]) -> Result<Command, String> {
             }
         }
     }
+    if direct_only && pairing_via_relay {
+        return Err(
+            "worker connect --direct-only cannot be combined with --pairing-via-relay".to_owned(),
+        );
+    }
     if pairing_stdin && pairing_address.is_some() {
         return Err(
             "pairing address must be supplied on stdin when --pairing-stdin is set, not on argv"
@@ -3281,8 +3315,18 @@ fn parse_worker_connect(args: &[String]) -> Result<Command, String> {
         pairing_stdin,
         name,
         pairing_via_relay,
+        direct_only,
         isolated_config_dir,
     }))
+}
+
+fn parse_worker_self_claim(args: &[String]) -> Result<Command, String> {
+    match args {
+        [] => Ok(Command::Worker(WorkerCommand::SelfClaim { json: false })),
+        [flag] if flag == "--json" => Ok(Command::Worker(WorkerCommand::SelfClaim { json: true })),
+        [other] => Err(format!("unknown worker self-claim argument '{other}'")),
+        _ => Err("worker self-claim accepts only optional --json".to_owned()),
+    }
 }
 
 fn parse_worker_rename(args: &[String]) -> Result<Command, String> {
@@ -4196,10 +4240,11 @@ User path:\n\
   herdr-mcp instance reap <name> --confirm  (ownership-checked named-instance uninstall; never default)\n\
   herdr-mcp qualification <lock|unlock|status>  (hold the runtime generation during release qualification)\n\
   herdr-mcp worker bootstrap  (macOS/Linux/Windows first device; guided Cloudflare Worker + enrollment bootstrap)\n\
-  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]  (macOS/Linux/Windows enrolled device; creates pairing or exact-device credential recovery)\n\
-  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]  (macOS/Linux/Windows enrolled default instance; probes remote support before creating a pairing and delivers address+code only via stdin over hc)\n\
+  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--direct-only]  (macOS/Linux/Windows enrolled device; creates pairing or exact-device credential recovery)\n\
+  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay | --direct-only] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]  (macOS/Linux/Windows enrolled default instance; probes remote support before creating a pairing and delivers address+code only via stdin over hc)\n\
+  herdr-mcp worker self-claim [--json]  (bind an Ed25519 keypair to the current enrolled device without re-pairing)\n\
   herdr-mcp worker credential-repair prepare|apply|finalize  (advanced headless repair; device secret never leaves the target machine)\n\
-  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay]  (macOS/Linux/Windows; uses the platform credential store and reads the 6-digit code as visible interactive terminal input (or one stdin line), never argv; pass --pairing-stdin to read both address and code from stdin)\n\
+  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay | --direct-only]  (macOS/Linux/Windows; uses the platform credential store and reads the 6-digit code as visible interactive terminal input (or one stdin line), never argv; pass --pairing-stdin to read both address and code from stdin)\n\
   herdr-mcp worker update  (existing fleet; release-matched in-place Edge reconcile)\n\
   herdr-mcp device list  (non-secret enrolled-device inventory; worker list is an alias)\n\
   herdr-mcp connector list  (enrolled-device credential; non-secret connector inventory)\n\
@@ -4386,7 +4431,7 @@ commands require an enrolled-device credential.\n\n\
       Pass `update apply --with-worker` to chain it from an interactive terminal.\n\
 \n\
   herdr-mcp device list\n      Lists the non-secret enrolled-device inventory and local Link/runtime\n      alignment. herdr-mcp worker list is a compatibility alias.\n      current_configured_device is true only when the payload contains exactly\n      one row whose device_id equals the explicit edge.device_id from the same\n      config load that authenticated the request, and the final response origin\n      is the configured edge.public_origin. Otherwise it is null. It describes\n      the configured enrollment only (current_configured_device_scope), never the\n      physical machine, reachability, or permission to bypass the Worker.\n      Inventory is fetched from the configured Worker, which is the active\n      transport; there is no LAN/Tailscale peer-direct discovery or reachability\n      claim.\n\n\
-  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n      Creates a pairing address for another computer to enroll. --recover-device\n      binds a one-time recovery pairing to an existing active device and preserves\n      its immutable device_id.\n\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]\n      Automated serial enrollment from the local default instance onto another\n      online hc machine. Verifies the target machine via `hc machine ls --json`\n      and probes the remote binary for `--pairing-stdin` support before creating\n      a pairing, pipes pairing address and code only on stdin to remote\n      `herdr-mcp worker connect --pairing-stdin` (never argv, env, logs, or\n      output), and cancels the pairing on failure. Pass --remote-binary with an\n      absolute executable path to target a specific remote binary for isolated\n      tests.\n\n  herdr-mcp worker credential-repair prepare\n      Advanced headless recovery on the broken device: generates/stages a new\n      local device secret and prints only its SHA-256 verifier, never the secret.\n\n  herdr-mcp worker credential-repair apply <device-id> <sha256-verifier> --confirm\n      Run from another enrolled fleet-admin device. Rebinds only the target\n      device verifier; the target device secret never crosses machines.\n\n  herdr-mcp worker credential-repair finalize --confirm\n      Run back on the repaired device. Commits the staged local secret, explicitly\n      switches the owned production Link to the device-specific credential service,\n      verifies launchd convergence, then deletes staging.\n\n  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay] [--isolated-config-dir DIR]\n      Enrolls this machine on macOS, Linux, or Windows; uses the platform credential store and reads the 6-digit code from an\n      interactive or stdin prompt, never argv. Pass --pairing-stdin instead of <pairing-address> to read both pairing address\n      and 6-digit code from stdin. Pass --pairing-via-relay (or set HERDR_MCP_PAIRING_VIA_RELAY=1) to opt in to\n      built-in relay pairing when the direct Edge path is unreachable before sending. Pass --isolated-config-dir DIR to enroll\n      into an existing 0700 directory outside the production config dir without activating services or reconciling Link\n      (also allowed on named HERDR_MCP_INSTANCE instances).\n\n  herdr-mcp device rename <name>\n      Renames the current enrolled device.\n\n  herdr-mcp device revoke <device-id> --confirm [--isolated-config-dir DIR]\n      Revokes the given enrolled device id. With --isolated-config-dir DIR, revokes only the device enrolled in that isolated\n      config dir and deletes its local per-device credential without touching production config or services.\n"
+  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--direct-only]\n      Creates a pairing address for another computer to enroll. --recover-device\n      binds a one-time recovery pairing to an existing active device and preserves\n      its immutable device_id. --direct-only enforces a 10-minute direct-only\n      Ed25519 window without relay or bearer fallback.\n\n  herdr-mcp worker self-claim [--json]\n      Binds an Ed25519 keypair to the current enrolled device without re-pairing.\n\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay | --direct-only] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]\n      Automated serial enrollment from the local default instance onto another\n      online hc machine. Verifies the target machine via `hc machine ls --json`\n      and probes the remote binary for `--pairing-stdin` support before creating\n      a pairing, pipes pairing address and code only on stdin to remote\n      `herdr-mcp worker connect --pairing-stdin` (never argv, env, logs, or\n      output), and cancels the pairing on failure. Pass --remote-binary with an\n      absolute executable path to target a specific remote binary for isolated\n      tests.\n\n  herdr-mcp worker credential-repair prepare\n      Advanced headless recovery on the broken device: generates/stages a new\n      local device secret and prints only its SHA-256 verifier, never the secret.\n\n  herdr-mcp worker credential-repair apply <device-id> <sha256-verifier> --confirm\n      Run from another enrolled fleet-admin device. Rebinds only the target\n      device verifier; the target device secret never crosses machines.\n\n  herdr-mcp worker credential-repair finalize --confirm\n      Run back on the repaired device. Commits the staged local secret, explicitly\n      switches the owned production Link to the device-specific credential service,\n      verifies launchd convergence, then deletes staging.\n\n  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay | --direct-only] [--isolated-config-dir DIR]\n      Enrolls this machine on macOS, Linux, or Windows; uses the platform credential store and reads the 6-digit code from an\n      interactive or stdin prompt, never argv. Pass --pairing-stdin instead of <pairing-address> to read both pairing address\n      and 6-digit code from stdin. Pass --pairing-via-relay (or set HERDR_MCP_PAIRING_VIA_RELAY=1) to opt in to\n      built-in relay pairing when the direct Edge path is unreachable before sending. Pass --isolated-config-dir DIR to enroll\n      into an existing 0700 directory outside the production config dir without activating services or reconciling Link\n      (also allowed on named HERDR_MCP_INSTANCE instances).\n\n  herdr-mcp device rename <name>\n      Renames the current enrolled device.\n\n  herdr-mcp device revoke <device-id> --confirm [--isolated-config-dir DIR]\n      Revokes the given enrolled device id. With --isolated-config-dir DIR, revokes only the device enrolled in that isolated\n      config dir and deletes its local per-device credential without touching production config or services.\n"
 }
 
 pub fn connector_help() -> &'static str {
@@ -5834,6 +5879,7 @@ mod tests {
                 ttl_seconds: 120,
                 name: Some("mac-b".to_owned()),
                 recover_device_id: None,
+                direct_only: false,
             })
         );
         assert_eq!(
@@ -5851,6 +5897,7 @@ mod tests {
                 pairing_stdin: false,
                 name: Some("mac-b".to_owned()),
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: None,
             })
         );
@@ -5870,6 +5917,7 @@ mod tests {
                 pairing_stdin: false,
                 name: Some("linux-a".to_owned()),
                 pairing_via_relay: true,
+                direct_only: false,
                 isolated_config_dir: None,
             })
         );
@@ -5890,6 +5938,7 @@ mod tests {
                 pairing_stdin: false,
                 name: Some("isolated-a".to_owned()),
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: Some(std::path::PathBuf::from("/tmp/herdr-isolated-a5f")),
             })
         );
@@ -5911,6 +5960,7 @@ mod tests {
                 pairing_stdin: true,
                 name: Some("remote-a".to_owned()),
                 pairing_via_relay: true,
+                direct_only: false,
                 isolated_config_dir: Some(std::path::PathBuf::from("/tmp/herdr-isolated-pa1")),
             })
         );
@@ -5943,6 +5993,7 @@ mod tests {
                 name: Some("remote-mac".to_owned()),
                 recover_device_id: None,
                 pairing_via_relay: true,
+                direct_only: false,
                 isolated_config_dir: Some(std::path::PathBuf::from("/tmp/herdr-isolated-pa1")),
                 remote_binary: None,
             })
@@ -5964,6 +6015,7 @@ mod tests {
                 name: None,
                 recover_device_id: None,
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: None,
                 remote_binary: Some(std::path::PathBuf::from("/tmp/pa1/herdr-mcp")),
             })
@@ -5985,6 +6037,7 @@ mod tests {
                 name: None,
                 recover_device_id: None,
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: None,
                 remote_binary: Some(std::path::PathBuf::from("C:\\Tools\\herdr-mcp.exe")),
             })
@@ -6101,6 +6154,7 @@ mod tests {
                 ttl_seconds: 600,
                 name: None,
                 recover_device_id: None,
+                direct_only: false,
             })
         );
         assert_eq!(
@@ -6240,6 +6294,7 @@ mod tests {
                 ttl_seconds: 600,
                 name: None,
                 recover_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+                direct_only: false,
             })
         );
         assert_eq!(
@@ -6248,6 +6303,7 @@ mod tests {
                 ttl_seconds: 600,
                 name: None,
                 recover_device_id: None,
+                direct_only: false,
             })
         );
         assert_eq!(
@@ -7506,7 +7562,7 @@ mod tests {
         assert!(text.contains("never file contents, environment values or secrets"));
         assert!(text.contains("worker bootstrap  (macOS/Linux/Windows first device"));
         assert!(text.contains(
-            "worker connect <pairing-address> [--name NAME] [--pairing-via-relay]  (macOS/Linux/Windows"
+            "worker connect <pairing-address> [--name NAME] [--pairing-via-relay | --direct-only]  (macOS/Linux/Windows"
         ));
         assert!(text.contains("worker credential-repair prepare|apply|finalize"));
         let worker = worker_help();
@@ -8063,5 +8119,65 @@ mod tests {
             assert!(localized.contains("herdr-mcp browser-page"));
             assert!(!localized.contains("Herdr-MCP"));
         }
+    }
+
+    #[test]
+    fn parses_worker_direct_only_and_self_claim_flags() {
+        assert_eq!(
+            parse(args(&["worker", "pair", "--direct-only"]))
+                .unwrap()
+                .command,
+            Command::Worker(WorkerCommand::Pair {
+                ttl_seconds: 600,
+                name: None,
+                recover_device_id: None,
+                direct_only: true,
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "worker",
+                "connect",
+                "https://edge.example/pair#pair_abc",
+                "--direct-only"
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::Connect {
+                pairing_address: Some("https://edge.example/pair#pair_abc".to_owned()),
+                pairing_stdin: false,
+                name: None,
+                pairing_via_relay: false,
+                direct_only: true,
+                isolated_config_dir: None,
+            })
+        );
+        assert!(
+            parse(args(&[
+                "worker",
+                "connect",
+                "https://edge.example/pair#pair_abc",
+                "--direct-only",
+                "--pairing-via-relay"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(args(&[
+                "worker",
+                "enroll",
+                "--on",
+                "mac-mini",
+                "--direct-only",
+                "--pairing-via-relay"
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            parse(args(&["worker", "self-claim", "--json"]))
+                .unwrap()
+                .command,
+            Command::Worker(WorkerCommand::SelfClaim { json: true })
+        );
     }
 }

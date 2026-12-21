@@ -3877,19 +3877,21 @@ fn verify_device_fleet_admin(
     edge_origin: &str,
     enrolled: &crate::worker::EnrolledCredential,
 ) -> Result<(), String> {
-    let request = crate::device_auth::apply_blocking_device_auth(
+    let response = crate::device_auth::send_blocking_device_request(
+        &edge_http.client,
         edge_http.client.get(format!("{edge_origin}/devices")),
         &enrolled.auth,
         crate::device_auth::DeviceHttpAuthRequest {
             workstation_id: Some(&enrolled.workstation_id),
             json_content_type: false,
         },
-    )?;
-    let response = request.send().map_err(|error| {
+        crate::device_auth::DEFAULT_DEVICE_HTTP_MAX_RESPONSE_BYTES,
+    )
+    .map_err(|error| {
         "canonical device credential could not be verified as fleet-admin".to_owned()
             + &format!(": {error}")
     })?;
-    let status = response.status();
+    let status = response.status;
     let payload: Value = response.json().map_err(|_| {
         format!(
             "canonical device verification returned non-JSON HTTP {}",
