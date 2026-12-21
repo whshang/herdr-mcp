@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.7.1 — 2026-12-21
+
+> 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.1.md](docs/releases/v1.7.1.md)。本版本基于 `main`（`e074488f`），新增常驻守护进程跨设备 Tailnet 连接池与短 TTL 设备目录缓存并打通 `hm --on` 写直连（含回环鉴权、能力协商、有界请求体与写关联加固）、发布 Public MCP Contract Epoch 9，并同步三语文档与异常恢复流水线 v7 契约。
+
+- **常驻守护进程跨设备 Tailnet 连接池、`hm --on` 写直连、目录缓存与回环安全加固（#1373 / #1375）：** 新增可复用的 `CrossDevicePool`（并发冷握手合并、无锁热并发 RPC、20 秒 `GET /devices` 目录缓存与过期负缓存刷新），在回环专用 `/internal/cross-device/{devices,rpc,attach-endpoint}` 暴露给 `hm` 与 `mcp-stdio` 共享；`hm --on` 写命令（`run` / `send` / `keys`）携带顶层 `client_request_id` 走 Tailnet 直连并在发送后未知失败时 fail-closed（零回退，并在未知失败错误中暴露 `client_request_id`），`mcp-stdio` 支持唯一在线显示名经缓存直连；同时为全套回环 `/internal/cross-device/*` 接口强制 runtime Bearer 鉴权、新增 `/internal/cross-device/capabilities` 能力协商与 RPC 404 fail-closed、`16 MiB` 有界读取及上游响应关联校验。
+- **Public MCP Contract Epoch 9 与 Edge v7 护栏（#1368）：** 发布 Public MCP Contract Epoch 9，为未升级至 Runtime Epoch 7 的旧节点在 `workstation-do` 发送路径拦截 v7 专属参数（HTTP `412 runtime_contract_upgrade_required`），并在 `herdr_inspect` 成功响应中剥离已废弃的根级 `semantic_judgment` 与 `workstation_info.native_migration`。
+- **文档与恢复流水线同步（#1371 / #1372）：** 同步三语 README、平台支持矩阵与快速开始文档至 `v1.7.1` / `Epoch 9` / `Epoch 7`，并将 `.github/workflows/rust-release-recover.yml` 回退源契约顺序前置 `runtime-exec-v7.json`。
+
 ## v1.7.0 — 2026-12-21
 
 > 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.0.md](docs/releases/v1.7.0.md)。本版本基于 `main`（`141039c2`），推进 Runtime Execution Contract 至 Epoch 7（`#1004`）、落地 Pair-Ed25519 基础设施与 `accept` 双轨兼容、补齐 Windows ConPTY / 系统代理 / 服务回滚与 macOS 单宿主 DEV 切换，并完成跨组件联调门禁与扩展 `0.1.270` 加固。
