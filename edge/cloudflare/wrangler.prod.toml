@@ -20,6 +20,7 @@ DEFAULT_WORKSTATION_ID = "dev_01M1E4VF6VGXAMGD0CN9WE8N7M"
 OAUTH_ISSUER = "https://herdr-mcp.agentforme.cc.cd"
 LINK_UPSTREAM_ORIGIN = "https://herdr-edge-prod.whshang.workers.dev"
 CROSS_DEVICE_GRANT_ENABLED = "true"
+DEVICE_AUTH_MODE = "enforce"
 
 [durable_objects]
 bindings = [
