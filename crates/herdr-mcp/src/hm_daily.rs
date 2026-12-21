@@ -1194,14 +1194,18 @@ fn run_device_ls(
 ) -> Result<HmResponse, HmResponse> {
     ensure_no_extra_args("device ls", rest, "Usage: hm device ls [--json]", fmt)?;
     let (inventory, source_id) = if let Some(cfg) = ctx.cross_device_config.as_ref() {
-        let inv = if let Some(port) = ctx.local_daemon_port {
+        let inv = if let Some((port, token)) = ctx.daemon_pool_endpoint() {
             match crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
                 port,
+                token,
                 &ctx.local_instance,
                 &cfg.source_device_id,
                 true,
             ) {
-                Ok(resp) => resp.inventory,
+                Ok(resp) => {
+                    ctx.daemon_pool_ready.set(Some(true));
+                    resp.inventory
+                }
                 Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
                     mcp_stdio_shim::fetch_cross_device_inventory(cfg).map_err(|e| {
                         project_tool_response(

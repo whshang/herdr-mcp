@@ -5550,33 +5550,60 @@ pub(crate) mod tests {
             };
 
             // `start_lazy_link_task` populates `CrossDevicePoolSlot` from `link_config` + `edge.public_origin`.
-            // Poll briefly for the slot to be populated (not 503 `cross_device_pool_unavailable`).
+            // Poll briefly via read-only `/capabilities` until `pool_ready == true`.
             let instance_label = crate::runtime_meta::runtime_instance_label();
-            let mut inv_err = None;
+            let mut pool_ready = false;
             for _ in 0..40 {
                 let instance_label = instance_label.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
+                    crate::cross_device_pool::DaemonCrossDeviceClient::probe_capabilities(
                         port,
+                        "host-xdev-token",
                         &instance_label,
                         device_id,
-                        false,
                     )
                 })
                 .await
                 .unwrap();
-                match res {
-                    Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    other => {
-                        inv_err = Some(other);
-                        break;
-                    }
+                if matches!(res, Ok(true)) {
+                    pool_ready = true;
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            match inv_err {
-                Some(Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err))) => {
+            assert!(pool_ready, "expected host CrossDevicePool to become ready");
+
+            // Missing/wrong bearer token must be refused with 401 (mapped to Unavailable on probe).
+            let instance_label_unauth = instance_label.clone();
+            let unauth_res = tokio::task::spawn_blocking(move || {
+                crate::cross_device_pool::DaemonCrossDeviceClient::probe_capabilities(
+                    port,
+                    "wrong-token",
+                    &instance_label_unauth,
+                    device_id,
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                unauth_res,
+                Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_))
+            ));
+
+            let instance_label_inv = instance_label.clone();
+            let inv_res = tokio::task::spawn_blocking(move || {
+                crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
+                    port,
+                    "host-xdev-token",
+                    &instance_label_inv,
+                    device_id,
+                    false,
+                )
+            })
+            .await
+            .unwrap();
+            match inv_res {
+                Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err)) => {
                     assert_ne!(err.code, "cross_device_pool_unavailable");
                 }
                 other => {
@@ -5603,11 +5630,13 @@ pub(crate) mod tests {
                 });
                 crate::cross_device_pool::DaemonCrossDeviceClient::dispatch_rpc(
                     port,
+                    "host-xdev-token",
                     &instance_label_rpc,
                     device_id,
                     peer_id,
                     &req,
                     &req_id,
+                    false,
                 )
             })
             .await

@@ -63,9 +63,14 @@ pub(crate) const TAILNET_PRIVATE_REVOCATION_SYNC_PATH: &str = "/internal/tailnet
 /// verified tailnet listener/revocation state before calling Edge
 /// `POST /devices/tailnet-binding` or on-demand refresh (DG-1 option B).
 pub(crate) const TAILNET_PRIVATE_STATE_PATH: &str = "/internal/tailnet/state";
+pub(crate) const CROSS_DEVICE_PRIVATE_CAPABILITIES_PATH: &str =
+    "/internal/cross-device/capabilities";
 pub(crate) const CROSS_DEVICE_PRIVATE_DEVICES_PATH: &str = "/internal/cross-device/devices";
 pub(crate) const CROSS_DEVICE_PRIVATE_RPC_PATH: &str = "/internal/cross-device/rpc";
 pub(crate) const CROSS_DEVICE_PRIVATE_ATTACH_PATH: &str = "/internal/cross-device/attach-endpoint";
+
+const CROSS_DEVICE_RPC_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const CROSS_DEVICE_ATTACH_MAX_BODY_BYTES: usize = 4096;
 
 pub(crate) type CrossDevicePoolSlot =
     Arc<RwLock<Option<Arc<crate::cross_device_pool::CrossDevicePool>>>>;
@@ -890,6 +895,10 @@ fn tailnet_private_router(private_state: TailnetPrivateState) -> Router {
         .route(TAILNET_PRIVATE_STATE_PATH, get(get_internal_tailnet_state))
         .route("/internal/tcc/verify", post(post_internal_tcc_verify))
         .route(
+            CROSS_DEVICE_PRIVATE_CAPABILITIES_PATH,
+            get(get_internal_cross_device_capabilities),
+        )
+        .route(
             CROSS_DEVICE_PRIVATE_DEVICES_PATH,
             get(get_internal_cross_device_devices),
         )
@@ -1199,9 +1208,7 @@ async fn verify_cross_device_loopback_request(
             }),
         ));
     }
-    if headers.contains_key(AUTHORIZATION)
-        && !strict_single_bearer_authorized(headers, &state.bearer_token)
-    {
+    if !strict_single_bearer_authorized(headers, &state.bearer_token) {
         return Some(json_response(
             StatusCode::UNAUTHORIZED,
             &json!({
@@ -1209,7 +1216,7 @@ async fn verify_cross_device_loopback_request(
                 "code": "unauthorized",
                 "delivery_state": "not_delivered",
                 "retryable": false,
-                "error": "invalid Authorization bearer token",
+                "error": "valid local runtime bearer token is required",
             }),
         ));
     }
@@ -1350,28 +1357,57 @@ async fn get_internal_cross_device_devices(
     }
 }
 
-async fn post_internal_cross_device_rpc(
+async fn get_internal_cross_device_capabilities(
     State(state): State<TailnetPrivateState>,
     OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     headers: HeaderMap,
-    body: Bytes,
 ) -> Response {
     if let Some(response) = verify_cross_device_loopback_request(&state, &headers, peer_addr).await
     {
         return response;
     }
-    if body.len() > 16 * 1024 * 1024 {
-        return json_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &json!({
-                "ok": false,
-                "code": "invalid_params",
-                "delivery_state": "not_delivered",
-                "retryable": false,
-                "error": "cross-device rpc payload exceeds 16 MiB cap",
-            }),
-        );
+    let pool_ready = state
+        .cross_device_pool
+        .read()
+        .ok()
+        .is_some_and(|guard| guard.is_some());
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "version": 1,
+            "pool_ready": pool_ready,
+            "max_rpc_body_bytes": CROSS_DEVICE_RPC_MAX_BODY_BYTES,
+        }),
+    )
+}
+
+async fn post_internal_cross_device_rpc(
+    State(state): State<TailnetPrivateState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    if let Some(response) = verify_cross_device_loopback_request(&state, &headers, peer_addr).await
+    {
+        return response;
     }
+    let body = match axum::body::to_bytes(body, CROSS_DEVICE_RPC_MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &json!({
+                    "ok": false,
+                    "code": "payload_too_large",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "error": "cross-device rpc payload exceeds 16 MiB cap",
+                }),
+            );
+        }
+    };
     let parsed: CrossDeviceRpcBody = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
@@ -1465,24 +1501,28 @@ async fn post_internal_cross_device_attach_endpoint(
     State(state): State<TailnetPrivateState>,
     OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     if let Some(response) = verify_cross_device_loopback_request(&state, &headers, peer_addr).await
     {
         return response;
     }
-    if body.len() > 4096 {
-        return json_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &json!({
-                "ok": false,
-                "code": "invalid_params",
-                "delivery_state": "not_delivered",
-                "retryable": false,
-                "error": "attach-endpoint payload exceeds 4 KiB cap",
-            }),
-        );
-    }
+    let body = match axum::body::to_bytes(body, CROSS_DEVICE_ATTACH_MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &json!({
+                    "ok": false,
+                    "code": "payload_too_large",
+                    "delivery_state": "not_delivered",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "error": "attach-endpoint payload exceeds 4 KiB cap",
+                }),
+            );
+        }
+    };
     let parsed: CrossDeviceAttachEndpointBody = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
@@ -21124,17 +21164,34 @@ mod tests {
         // 1. Trusted Unix extension IPC (`candidate_router`) must NOT expose `/internal/cross-device/*`.
         let mut ext_state = app_state.clone();
         ext_state.trusted_extension_ipc = true;
-        let ext_resp = candidate_router(ext_state)
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ext_resp.status(), StatusCode::NOT_FOUND);
+        let ext_router = candidate_router(ext_state);
+        for path in [
+            CROSS_DEVICE_PRIVATE_CAPABILITIES_PATH,
+            CROSS_DEVICE_PRIVATE_DEVICES_PATH,
+            CROSS_DEVICE_PRIVATE_RPC_PATH,
+            CROSS_DEVICE_PRIVATE_ATTACH_PATH,
+        ] {
+            let method = if path == CROSS_DEVICE_PRIVATE_CAPABILITIES_PATH
+                || path == CROSS_DEVICE_PRIVATE_DEVICES_PATH
+            {
+                "GET"
+            } else {
+                "POST"
+            };
+            let ext_resp = ext_router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("authorization", format!("Bearer {runtime_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ext_resp.status(), StatusCode::NOT_FOUND, "path={path}");
+        }
 
         let router = loopback_candidate_router(app_state, private_state);
 
@@ -21146,6 +21203,7 @@ mod tests {
                     .method("GET")
                     .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
                     .header("host", "127.0.0.1:8772")
+                    .header("authorization", format!("Bearer {runtime_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -21158,6 +21216,7 @@ mod tests {
             .method("GET")
             .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
             .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
             .body(Body::empty())
             .unwrap();
         req.extensions_mut()
@@ -21170,6 +21229,7 @@ mod tests {
             .method("GET")
             .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
             .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
             .header("origin", "https://evil.example")
             .body(Body::empty())
             .unwrap();
@@ -21178,24 +21238,53 @@ mod tests {
         let with_origin = router.clone().oneshot(req).await.unwrap();
         assert_eq!(with_origin.status(), StatusCode::FORBIDDEN);
 
-        // 5. Loopback peer + wrong bearer -> 401.
-        let mut req = Request::builder()
-            .method("GET")
-            .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
-            .header("host", "127.0.0.1:8772")
-            .header("authorization", "Bearer wrong-token")
-            .body(Body::empty())
-            .unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50002))));
-        let bad_auth = router.clone().oneshot(req).await.unwrap();
-        assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+        // 5. Loopback peer + missing or wrong bearer -> 401 on GET & both POST routes.
+        for (method, path) in [
+            ("GET", CROSS_DEVICE_PRIVATE_CAPABILITIES_PATH),
+            ("GET", CROSS_DEVICE_PRIVATE_DEVICES_PATH),
+            ("POST", CROSS_DEVICE_PRIVATE_RPC_PATH),
+            ("POST", CROSS_DEVICE_PRIVATE_ATTACH_PATH),
+        ] {
+            let mut missing_req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1:8772")
+                .body(Body::empty())
+                .unwrap();
+            missing_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50002))));
+            let missing_auth = router.clone().oneshot(missing_req).await.unwrap();
+            assert_eq!(
+                missing_auth.status(),
+                StatusCode::UNAUTHORIZED,
+                "missing bearer on {method} {path}"
+            );
 
-        // 6. Loopback peer + mismatched device_id fence -> 409 not_delivered.
+            let mut wrong_req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1:8772")
+                .header("authorization", "Bearer wrong-token")
+                .body(Body::empty())
+                .unwrap();
+            wrong_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50002))));
+            let bad_auth = router.clone().oneshot(wrong_req).await.unwrap();
+            assert_eq!(
+                bad_auth.status(),
+                StatusCode::UNAUTHORIZED,
+                "wrong bearer on {method} {path}"
+            );
+        }
+
+        // 6. Loopback peer + valid bearer + mismatched device_id fence -> 409 not_delivered.
         let mut req = Request::builder()
             .method("GET")
             .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
             .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
             .header(
                 crate::cross_device_pool::EXPECTED_DEVICE_ID_HEADER,
                 "dev_01J9Z000000000000000000099",
@@ -21207,11 +21296,39 @@ mod tests {
         let fence_mismatch = router.clone().oneshot(req).await.unwrap();
         assert_eq!(fence_mismatch.status(), StatusCode::CONFLICT);
 
-        // 7. Loopback peer + matching fence + unconfigured pool -> 503 cross_device_pool_unavailable.
+        // 7. Valid bearer on `/capabilities` -> 200 `{ ok: true, version: 1, pool_ready: false, max_rpc_body_bytes: 16 MiB }`.
+        let mut cap_req = Request::builder()
+            .method("GET")
+            .uri(CROSS_DEVICE_PRIVATE_CAPABILITIES_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
+            .header("x-herdr-expected-instance", "default")
+            .header(
+                crate::cross_device_pool::EXPECTED_DEVICE_ID_HEADER,
+                "dev_01J9Z000000000000000000001",
+            )
+            .body(Body::empty())
+            .unwrap();
+        cap_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50004))));
+        let cap_resp = router.clone().oneshot(cap_req).await.unwrap();
+        assert_eq!(cap_resp.status(), StatusCode::OK);
+        let cap_bytes = cap_resp.into_body().collect().await.unwrap().to_bytes();
+        let cap_json: Value = serde_json::from_slice(&cap_bytes).unwrap();
+        assert_eq!(cap_json["version"], 1);
+        assert_eq!(cap_json["pool_ready"], false);
+        assert_eq!(
+            cap_json["max_rpc_body_bytes"],
+            CROSS_DEVICE_RPC_MAX_BODY_BYTES
+        );
+
+        // 8. Valid bearer + matching fence + unconfigured pool -> 503 cross_device_pool_unavailable.
         let mut req = Request::builder()
             .method("GET")
             .uri(CROSS_DEVICE_PRIVATE_DEVICES_PATH)
             .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
             .header("x-herdr-expected-instance", "default")
             .header(
                 crate::cross_device_pool::EXPECTED_DEVICE_ID_HEADER,
@@ -21220,9 +21337,67 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50004))));
-        let pool_missing = router.oneshot(req).await.unwrap();
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50005))));
+        let pool_missing = router.clone().oneshot(req).await.unwrap();
         assert_eq!(pool_missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 9. POST /rpc >2 MiB (3 MiB) bypasses Axum's 2 MiB default and reaches handler (503 unconfigured pool, NOT 413);
+        //    >16 MiB on /rpc and >4 KiB on /attach-endpoint return structured JSON 413 payload_too_large.
+        let pad_3mib = "a".repeat(3 * 1024 * 1024);
+        let body_3mib = serde_json::to_vec(&json!({
+            "target_device_id": "dev_01J9Z000000000000000000002",
+            "request": { "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "pad": pad_3mib } },
+            "request_id": 1
+        }))
+        .unwrap();
+        let mut req_3mib = Request::builder()
+            .method("POST")
+            .uri(CROSS_DEVICE_PRIVATE_RPC_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
+            .body(Body::from(body_3mib))
+            .unwrap();
+        req_3mib
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50006))));
+        let resp_3mib = router.clone().oneshot(req_3mib).await.unwrap();
+        assert_eq!(resp_3mib.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let over_16mib = vec![b'x'; CROSS_DEVICE_RPC_MAX_BODY_BYTES + 1];
+        let mut req_over_16 = Request::builder()
+            .method("POST")
+            .uri(CROSS_DEVICE_PRIVATE_RPC_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
+            .body(Body::from(over_16mib))
+            .unwrap();
+        req_over_16
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50007))));
+        let resp_over_16 = router.clone().oneshot(req_over_16).await.unwrap();
+        assert_eq!(resp_over_16.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes_over_16 = resp_over_16.into_body().collect().await.unwrap().to_bytes();
+        let json_over_16: Value = serde_json::from_slice(&bytes_over_16).unwrap();
+        assert_eq!(json_over_16["code"], "payload_too_large");
+        assert_eq!(json_over_16["delivery_state"], "not_delivered");
+
+        let over_4kib = vec![b'x'; CROSS_DEVICE_ATTACH_MAX_BODY_BYTES + 1];
+        let mut req_over_4k = Request::builder()
+            .method("POST")
+            .uri(CROSS_DEVICE_PRIVATE_ATTACH_PATH)
+            .header("host", "127.0.0.1:8772")
+            .header("authorization", format!("Bearer {runtime_token}"))
+            .body(Body::from(over_4kib))
+            .unwrap();
+        req_over_4k
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50008))));
+        let resp_over_4k = router.oneshot(req_over_4k).await.unwrap();
+        assert_eq!(resp_over_4k.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes_over_4k = resp_over_4k.into_body().collect().await.unwrap().to_bytes();
+        let json_over_4k: Value = serde_json::from_slice(&bytes_over_4k).unwrap();
+        assert_eq!(json_over_4k["code"], "payload_too_large");
+        assert_eq!(json_over_4k["delivery_state"], "not_delivered");
 
         std::fs::remove_dir_all(dir).ok();
     }

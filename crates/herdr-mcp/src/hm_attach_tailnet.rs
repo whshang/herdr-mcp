@@ -98,9 +98,10 @@ pub(crate) fn handle_remote_attach(
         if write && let Err(err) = check_writer_readonly() {
             return err_resp(cfg, sel, &dev, &aud, wf, err, None, None, fmt);
         }
-        let ep_res = if let Some(port) = ctx.local_daemon_port {
+        let ep_res = if let Some((port, token)) = ctx.daemon_pool_endpoint() {
             match crate::cross_device_pool::DaemonCrossDeviceClient::acquire_attach_endpoint(
                 port,
+                token,
                 &ctx.local_instance,
                 &cfg.source_device_id,
                 &dev.device_id,
