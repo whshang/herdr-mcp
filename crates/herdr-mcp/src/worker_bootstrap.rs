@@ -3877,19 +3877,21 @@ fn verify_device_fleet_admin(
     edge_origin: &str,
     enrolled: &crate::worker::EnrolledCredential,
 ) -> Result<(), String> {
-    let request = crate::device_auth::apply_blocking_device_auth(
+    let response = crate::device_auth::send_blocking_device_request(
+        &edge_http.client,
         edge_http.client.get(format!("{edge_origin}/devices")),
         &enrolled.auth,
         crate::device_auth::DeviceHttpAuthRequest {
             workstation_id: Some(&enrolled.workstation_id),
             json_content_type: false,
         },
-    )?;
-    let response = request.send().map_err(|error| {
+        crate::device_auth::DEFAULT_DEVICE_HTTP_MAX_RESPONSE_BYTES,
+    )
+    .map_err(|error| {
         "canonical device credential could not be verified as fleet-admin".to_owned()
             + &format!(": {error}")
     })?;
-    let status = response.status();
+    let status = response.status;
     let payload: Value = response.json().map_err(|_| {
         format!(
             "canonical device verification returned non-JSON HTTP {}",
@@ -5949,7 +5951,7 @@ mod tests {
             "edgeVersion": "0.4.6-dev",
             "contractEpoch": 7,
             "contractHash": "sha256:public-v7",
-            "runtimeContractEpoch": 6,
+            "runtimeContractEpoch": 7,
             "runtimeContractHash": crate::link::daemon::PUBLIC_CONTRACT_HASH,
         });
         assert!(validate_health_payload(&payload, "herdr-edge-mac", Some("0.4.6-dev")).is_ok());
@@ -5965,7 +5967,7 @@ mod tests {
             "contractHash": "sha256:public-v7",
             "runtimeContractEpoch": 2,
             "runtimeContractHash": crate::link::daemon::LEGACY_EPOCH2_CONTRACT_HASH,
-            "currentRuntimeContractEpoch": 6,
+            "currentRuntimeContractEpoch": 7,
             "currentRuntimeContractHash": crate::link::daemon::PUBLIC_CONTRACT_HASH,
         });
         assert!(validate_health_payload(&payload, "herdr-edge-mac", Some("0.4.6-dev")).is_ok());
@@ -5985,7 +5987,7 @@ mod tests {
             "contractHash": "sha256:public-v7",
             "runtimeContractEpoch": 2,
             "runtimeContractHash": crate::link::daemon::LEGACY_EPOCH2_CONTRACT_HASH,
-            "currentRuntimeContractEpoch": 5,
+            "currentRuntimeContractEpoch": 6,
             "currentRuntimeContractHash": crate::link::daemon::PREVIOUS_PUBLIC_CONTRACT_HASH,
         });
         assert!(validate_health_payload(&payload, "herdr-edge-mac", Some("0.4.6-dev")).is_ok());
@@ -6035,7 +6037,7 @@ mod tests {
         let payload = json!({
             "ok": true,
             "service": "herdr-edge-mac",
-            "contractEpoch": 6,
+            "contractEpoch": 7,
             "contractHash": crate::link::daemon::PUBLIC_CONTRACT_HASH,
         });
         assert!(

@@ -1728,8 +1728,8 @@ mod tests {
         let previous_schema = contract::previous_state_schema().unwrap();
         let current_local = contract::identity().unwrap();
         let current_schema = contract::state_schema().unwrap();
-        assert_eq!(previous_local.epoch, 5);
-        assert_eq!(current_local.epoch, 6);
+        assert_eq!(previous_local.epoch, 6);
+        assert_eq!(current_local.epoch, 7);
         assert_eq!(previous_schema, SCHEMA_VERSION);
         assert_eq!(current_schema, SCHEMA_VERSION);
 

@@ -322,6 +322,17 @@ fn qualify(
     evidence: &[u8],
     expected_target_version: &str,
 ) -> Check<QualifiedPair> {
+    let expected_contract = crate::contract::identity().map_err(|_| Refusal::Incompatible)?;
+    qualify_for_contract(s, t, evidence, expected_target_version, &expected_contract)
+}
+
+fn qualify_for_contract(
+    s: &AuthenticRelease,
+    t: &AuthenticRelease,
+    evidence: &[u8],
+    expected_target_version: &str,
+    expected_contract: &crate::contract::ContractIdentity,
+) -> Check<QualifiedPair> {
     let Some(expected_version) = admitted_bridge_target_version(expected_target_version) else {
         return Err(Refusal::Incompatible);
     };
@@ -337,7 +348,7 @@ fn qualify(
         || s.plan.state_schema_migration.is_some()
         || t.plan.state_schema_migration.is_some()
         || s.plan.contract != t.plan.contract
-        || s.plan.contract != crate::contract::identity().map_err(|_| Refusal::Incompatible)?
+        || s.plan.contract != *expected_contract
         || s.value["state_schema"].as_i64() != Some(crate::state_store::SCHEMA_VERSION)
         || t.value["state_schema"] != s.value["state_schema"]
     {
@@ -1327,6 +1338,26 @@ mod tests {
                 manifest_digest: sha256_bytes(&serde_json::to_vec(v).unwrap()),
             }
         }
+        fn fixture_verified_for_contract(
+            v: &Value,
+            platform: &str,
+            contract: &crate::contract::ContractIdentity,
+        ) -> AuthenticRelease {
+            let current = crate::contract::identity().unwrap();
+            let mut normalized = v.clone();
+            normalized["contract"] = json!({
+                "epoch": current.epoch,
+                "hash": current.hash,
+                "tool_count": current.tool_count,
+            });
+            let mut plan = parse_release_plan(&normalized, platform).unwrap();
+            plan.contract = contract.clone();
+            AuthenticRelease {
+                plan,
+                value: v.clone(),
+                manifest_digest: sha256_bytes(&serde_json::to_vec(v).unwrap()),
+            }
+        }
         fn pair(&self) -> Check<QualifiedPair> {
             qualify(
                 &Self::fixture_verified(&self.s, TEST_ARM64),
@@ -2202,6 +2233,21 @@ mod tests {
         assert_eq!(bound.pair.target_version, "1.5.1");
     }
 
+    fn manifest_for_contract(
+        version: &str,
+        commit: &str,
+        bytes: &[u8],
+        contract: &crate::contract::ContractIdentity,
+    ) -> Value {
+        let mut value = manifest(version, commit, bytes);
+        value["contract"] = json!({
+            "epoch": contract.epoch,
+            "hash": contract.hash,
+            "tool_count": contract.tool_count,
+        });
+        value
+    }
+
     #[test]
     fn legacy_pair_accepts_generator_produced_qualification_fixture() {
         let fixture_bytes = include_bytes!(
@@ -2209,11 +2255,12 @@ mod tests {
         );
         let fixture_sha = sha256_bytes(fixture_bytes);
         let stock_source_sha = "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c";
+        let previous = crate::contract::previous_identity().unwrap();
 
-        let mut s = manifest("1.4.1", STOCK, A);
+        let mut s = manifest_for_contract("1.4.1", STOCK, A, &previous);
         s["assets"][0]["sha256"] = json!(stock_source_sha);
 
-        let mut t = manifest("1.5.0", &"b".repeat(40), B);
+        let mut t = manifest_for_contract("1.5.0", &"b".repeat(40), B, &previous);
         t["legacy_compatible_pairs"] = json!([{
             "platform": TEST_ARM64,
             "source_commit": STOCK,
@@ -2223,13 +2270,19 @@ mod tests {
             "qualification_sha256": fixture_sha
         }]);
 
-        let qualified = qualify(
-            &Claims::fixture_verified(&s, TEST_ARM64),
-            &Claims::fixture_verified(&t, TEST_ARM64),
-            fixture_bytes,
-            "1.5.0",
-        )
-        .unwrap();
+        let s_verified = Claims::fixture_verified_for_contract(&s, TEST_ARM64, &previous);
+        let t_verified = Claims::fixture_verified_for_contract(&t, TEST_ARM64, &previous);
+
+        // Production qualify() runs against the current epoch-7 identity and
+        // must fail closed on an epoch-6 stock v1.4.1 -> v1.5.0 pair.
+        assert!(matches!(
+            qualify(&s_verified, &t_verified, fixture_bytes, "1.5.0"),
+            Err(Refusal::Incompatible)
+        ));
+
+        let qualified =
+            qualify_for_contract(&s_verified, &t_verified, fixture_bytes, "1.5.0", &previous)
+                .unwrap();
         assert_eq!(qualified.platform, TEST_ARM64);
         assert_eq!(qualified.source, stock_source_sha);
         assert_eq!(qualified.target, sha256_bytes(B));
@@ -2242,12 +2295,14 @@ mod tests {
         let tampered_bytes = serde_json::to_vec(&tampered_value).unwrap();
         t["legacy_compatible_pairs"][0]["qualification_sha256"] =
             json!(sha256_bytes(&tampered_bytes));
+        let t_tampered = Claims::fixture_verified_for_contract(&t, TEST_ARM64, &previous);
         assert!(matches!(
-            qualify(
-                &Claims::fixture_verified(&s, TEST_ARM64),
-                &Claims::fixture_verified(&t, TEST_ARM64),
+            qualify_for_contract(
+                &s_verified,
+                &t_tampered,
                 &tampered_bytes,
                 "1.5.0",
+                &previous,
             ),
             Err(Refusal::Qualification)
         ));

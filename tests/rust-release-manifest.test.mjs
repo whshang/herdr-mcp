@@ -38,7 +38,7 @@ test("user receives a complete trusted manifest | Given all release assets | Whe
   await mkdir(assetsDir, { recursive: true });
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.2.3-alpha.4"\n');
   await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), 'pub const SCHEMA_VERSION: i64 = 4;\n');
-  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), JSON.stringify({
     contract_epoch: 3,
     contract_hash: "sha256:test",
     tool_count: 18,
@@ -119,13 +119,13 @@ test("user receives a complete trusted manifest | Given all release assets | Whe
   }
 });
 
-test("user can cross one runtime epoch | Given the frozen rollback baseline | When building an epoch-6 manifest | Then it declares the frozen schema and one forward migration", async () => {
+test("user can cross one runtime epoch | Given the frozen rollback baseline | When building an epoch-7 manifest | Then it declares the frozen schema and one forward migration", async () => {
   const root = await mkdtemp(join(tmpdir(), "herdr-rust-release-migration-"));
   const assetsDir = join(root, "assets");
   await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
   await mkdir(join(root, "contracts"), { recursive: true });
   await mkdir(assetsDir);
-  const previous = JSON.parse(await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8"));
+  const previous = JSON.parse(await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
   assert.equal(PREVIOUS_FROZEN_RUNTIME_SCHEMA, 16);
   assert.deepEqual(
     {
@@ -135,15 +135,15 @@ test("user can cross one runtime epoch | Given the frozen rollback baseline | Wh
       state_schema: previous.state_schema,
     },
     {
-      epoch: 5,
-      hash: "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030",
+      epoch: 6,
+      hash: "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e",
       tool_count: 18,
       state_schema: 16,
     },
   );
-  const current = await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8");
-  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), current);
-  await writeFile(join(root, "contracts", "runtime-exec-v5.json"), JSON.stringify(previous));
+  const current = await readFile(new URL("../contracts/runtime-exec-v7.json", import.meta.url), "utf8");
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), current);
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify(previous));
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nversion = "1.1.0-rc.1"\n');
   const schemaPath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
   await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
@@ -160,12 +160,12 @@ test("user can cross one runtime epoch | Given the frozen rollback baseline | Wh
     assert.equal(manifest.schema_version, 2);
     assert.equal(manifest.state_schema, 16);
     assert.deepEqual(manifest.contract_migration, {
-      from: { epoch: 5, hash: previous.contract_hash, tool_count: 18 },
+      from: { epoch: 6, hash: previous.contract_hash, tool_count: 18 },
       state_schema_from: 16,
     });
     assert.equal(Object.hasOwn(manifest, "state_schema_migration"), false);
     assert.deepEqual(manifest.contract, {
-      epoch: 6, hash: JSON.parse(current).contract_hash, tool_count: 18,
+      epoch: 7, hash: JSON.parse(current).contract_hash, tool_count: 18,
     });
     assert.equal(manifest.release_identity.source_ref, options.sourceRef);
     assert.equal(manifest.assets.length, RUST_RELEASE_TARGETS.length);
@@ -174,7 +174,7 @@ test("user can cross one runtime epoch | Given the frozen rollback baseline | Wh
     assert.equal(nextMigrated.state_schema, 17);
     assert.deepEqual(nextMigrated.state_schema_migration, { from: 16, to: 17, reversible: false });
     assert.deepEqual(nextMigrated.contract_migration, {
-      from: { epoch: 5, hash: previous.contract_hash, tool_count: 18 },
+      from: { epoch: 6, hash: previous.contract_hash, tool_count: 18 },
       state_schema_from: 16,
     });
     for (const schema of [15, 18]) {
@@ -184,13 +184,13 @@ test("user can cross one runtime epoch | Given the frozen rollback baseline | Wh
         /previous frozen runtime requires state schema 16 or 17/,
       );
     }
-    await writeFile(join(root, "contracts", "runtime-exec-v5.json"), JSON.stringify({ ...previous, state_schema: 15 }));
+    await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({ ...previous, state_schema: 15 }));
     await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
     const migrated = await buildRustReleaseManifest(options);
     assert.equal(migrated.state_schema, 16);
     assert.deepEqual(migrated.state_schema_migration, { from: 15, to: 16, reversible: false });
     assert.deepEqual(migrated.contract_migration, {
-      from: { epoch: 5, hash: previous.contract_hash, tool_count: 18 },
+      from: { epoch: 6, hash: previous.contract_hash, tool_count: 18 },
       state_schema_from: 15,
     });
     for (const schema of [14, 17]) {
@@ -201,7 +201,7 @@ test("user can cross one runtime epoch | Given the frozen rollback baseline | Wh
       );
     }
     await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
-    await writeFile(join(root, "contracts", "runtime-exec-v5.json"), JSON.stringify({ ...previous, contract_epoch: 4 }));
+    await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({ ...previous, contract_epoch: 5 }));
     await assert.rejects(buildRustReleaseManifest(options), /invalid previous frozen runtime contract/);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -219,7 +219,7 @@ test("Rust release manifest refuses incomplete assets and tag/version drift", as
   await mkdir(assetsDir, { recursive: true });
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nversion = "1.0.0"\n');
   await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), 'pub const SCHEMA_VERSION: i64 = 4;\n');
-  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({ contract_epoch: 3, contract_hash: "h", tool_count: 18 }));
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), JSON.stringify({ contract_epoch: 3, contract_hash: "h", tool_count: 18 }));
   try {
     await assert.rejects(
       buildRustReleaseManifest({
@@ -299,11 +299,13 @@ test("user receives a manifest-bound legacy pair qualification digest | Given a 
   const contractHash = profile.contract.hash;
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
   await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "pub const SCHEMA_VERSION: i64 = 16;\n");
-  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({
+  const syntheticStockContract = JSON.stringify({
     contract_epoch: 6,
     contract_hash: contractHash,
     tool_count: 18,
-  }));
+  });
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), syntheticStockContract);
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), syntheticStockContract);
   await writeFile(join(root, "contracts", "runtime-exec-v5.json"), JSON.stringify({
     contract_epoch: 5,
     contract_hash: `sha256:${"5".repeat(64)}`,
@@ -372,11 +374,13 @@ test("user manifest build rejects unqualified or tampered legacy qualification a
   const schemaPath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
   await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
-  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({
+  const syntheticStockContract = JSON.stringify({
     contract_epoch: 6,
     contract_hash: contractHash,
     tool_count: 18,
-  }));
+  });
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), syntheticStockContract);
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), syntheticStockContract);
   await writeFile(join(root, "contracts", "runtime-exec-v5.json"), JSON.stringify({
     contract_epoch: 5,
     contract_hash: `sha256:${"5".repeat(64)}`,
@@ -512,6 +516,7 @@ test("user receives a deterministic legacy pair qualification asset | Given a 1.
   const prevContract = await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8");
   const currentStateStore = await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8");
   await writeFile(join(root, "contracts", "runtime-exec-v6.json"), currentContract);
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), currentContract);
   await writeFile(join(root, "contracts", "runtime-exec-v5.json"), prevContract);
   await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), currentStateStore);
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
@@ -624,7 +629,9 @@ test("user qualification generator refuses unqualified targets, schema migration
   await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
   await mkdir(join(root, "contracts"), { recursive: true });
   await mkdir(assetsDir, { recursive: true });
-  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
+  const stockV6Text = await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8");
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), stockV6Text);
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), stockV6Text);
   await writeFile(join(root, "contracts", "runtime-exec-v5.json"), await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8"));
   const schemaPath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
   await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
@@ -769,9 +776,11 @@ test("user cannot qualify a drifted contract or arbitrary source digest | Given 
   await mkdir(assetsDir, { recursive: true });
 
   const stockContract = JSON.parse(await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
+  const realV7ContractText = await readFile(new URL("../contracts/runtime-exec-v7.json", import.meta.url), "utf8");
   const prevContract = await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8");
   const currentStateStore = await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8");
   await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify(stockContract));
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), JSON.stringify(stockContract));
   await writeFile(join(root, "contracts", "runtime-exec-v5.json"), prevContract);
   await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), currentStateStore);
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
@@ -820,6 +829,7 @@ test("user cannot qualify a drifted contract or arbitrary source digest | Given 
       ["tool_count", { ...stockContract, tool_count: stockContract.tool_count + 1 }],
     ]) {
       await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify(mutatedContract));
+      await writeFile(join(root, "contracts", "runtime-exec-v7.json"), JSON.stringify(mutatedContract));
       await assert.rejects(
         buildLegacyPairQualification({ root, assetsDir }),
         /contract/,
@@ -841,13 +851,29 @@ test("user cannot qualify a drifted contract or arbitrary source digest | Given 
     const stockText = JSON.stringify(stockContract);
     const toolCountLiteral = `"tool_count":${stockContract.tool_count}`;
     assert.ok(stockText.includes(toolCountLiteral));
+    const mutatedToolCountText = stockText.replace(toolCountLiteral, `${toolCountLiteral}.0`);
     await writeFile(
       join(root, "contracts", "runtime-exec-v6.json"),
-      stockText.replace(toolCountLiteral, `${toolCountLiteral}.0`),
+      mutatedToolCountText,
+    );
+    await writeFile(
+      join(root, "contracts", "runtime-exec-v7.json"),
+      mutatedToolCountText,
     );
     await assert.rejects(buildLegacyPairQualification({ root, assetsDir }), /tool_count/);
     await assert.rejects(buildRustReleaseManifest(manifestOptions), /tool_count/);
     await writeFile(join(root, "contracts", "runtime-exec-v6.json"), stockText);
+    await writeFile(join(root, "contracts", "runtime-exec-v7.json"), stockText);
+
+    // 3b. Real epoch-7 runtime-exec-v7.json must fail closed against stock-1.4.1-split-v1 qualification.
+    await writeFile(join(root, "contracts", "runtime-exec-v7.json"), realV7ContractText);
+    await writeFile(qualPath, baselineQual.json);
+    await assert.rejects(
+      buildRustReleaseManifest(manifestOptions),
+      /legacy qualification runtime contract mismatch/,
+    );
+    await rm(qualPath);
+    await writeFile(join(root, "contracts", "runtime-exec-v7.json"), stockText);
 
     // 4. A commented-out declaration must not mask the compiled schema version.
     const stateStorePath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
@@ -917,7 +943,9 @@ test("user cannot publish modified qualification or binary bytes | Given a relea
   await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
   await mkdir(join(root, "contracts"), { recursive: true });
   await mkdir(assetsDir, { recursive: true });
-  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
+  const stockV6Text = await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8");
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), stockV6Text);
+  await writeFile(join(root, "contracts", "runtime-exec-v7.json"), stockV6Text);
   await writeFile(join(root, "contracts", "runtime-exec-v5.json"), await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8"));
   await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8"));
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
@@ -1018,7 +1046,9 @@ test("user cannot qualify malformed semver or non-1.5/1.6 release targets | Give
   try {
     await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
     await mkdir(join(root, "contracts"), { recursive: true });
-    await writeFile(join(root, "contracts", "runtime-exec-v6.json"), await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
+    const strictV6Text = await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8");
+    await writeFile(join(root, "contracts", "runtime-exec-v6.json"), strictV6Text);
+    await writeFile(join(root, "contracts", "runtime-exec-v7.json"), await readFile(new URL("../contracts/runtime-exec-v7.json", import.meta.url), "utf8"));
     await writeFile(join(root, "contracts", "runtime-exec-v5.json"), await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8"));
     await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8"));
 

@@ -28,7 +28,7 @@ export const RUST_RELEASE_PROVENANCE = Object.freeze({
   runnerEnvironment: "github-hosted",
 });
 
-const previousContractPath = fileURLToPath(new URL("../contracts/runtime-exec-v5.json", import.meta.url));
+const previousContractPath = fileURLToPath(new URL("../contracts/runtime-exec-v6.json", import.meta.url));
 const previousContract = JSON.parse(readFileSync(previousContractPath, "utf8"));
 if (!Number.isSafeInteger(previousContract.state_schema) || previousContract.state_schema <= 0) {
   throw new Error("invalid previous frozen runtime state schema");
@@ -319,7 +319,7 @@ export async function buildRustReleaseManifest({
   }
   const cargo = await readFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), "utf8");
   const stateStore = await readFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "utf8");
-  const contract = parseRuntimeContractDescriptor(await readFile(join(root, "contracts", "runtime-exec-v6.json"), "utf8"));
+  const contract = parseRuntimeContractDescriptor(await readFile(join(root, "contracts", "runtime-exec-v7.json"), "utf8"));
   const version = parseCargoPackageVersion(cargo);
   const stateSchema = parseRustStateSchema(stateStore);
   let contractMigration;
