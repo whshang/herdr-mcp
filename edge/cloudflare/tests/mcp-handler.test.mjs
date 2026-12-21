@@ -7,6 +7,7 @@ import { EPOCH4_CONTRACT } from "../dist/contracts/epoch4.js";
 import { EPOCH5_CONTRACT } from "../dist/contracts/epoch5.js";
 import { EPOCH6_CONTRACT } from "../dist/contracts/epoch6.js";
 import { EPOCH8_CONTRACT } from "../dist/contracts/epoch8.js";
+import { EPOCH9_CONTRACT } from "../dist/contracts/epoch9.js";
 import { isCompatibleRuntimeContract, RUNTIME_EXECUTION_CONTRACT } from "../dist/contracts/runtime.js";
 import { encodeDeviceRef } from "../dist/device-refs.js";
 import { makeLimits } from "../dist/limits.js";
@@ -305,10 +306,10 @@ test("tools/list exposes runtime tools plus edge-local herdr_devices", async () 
   assert.equal(r.body.result._meta.herdr.contract_hash, EPOCH3_CONTRACT.contract_hash);
 });
 
-test("user discovers consistent first-party public tools | Given a dev or prod Edge configuration | When initializing and listing tools | Then epoch 8 metadata matches across discovery surfaces", async () => {
+test("user discovers consistent first-party public tools | Given a dev or prod Edge configuration | When initializing and listing tools | Then epoch 9 metadata matches across discovery surfaces", async () => {
   for (const [edgeEnv, expected] of [
-    ["dev", EPOCH8_CONTRACT],
-    ["prod", EPOCH8_CONTRACT],
+    ["dev", EPOCH9_CONTRACT],
+    ["prod", EPOCH9_CONTRACT],
     [undefined, EPOCH3_CONTRACT],
     ["staging", EPOCH3_CONTRACT],
   ]) {
@@ -339,6 +340,41 @@ test("user discovers consistent first-party public tools | Given a dev or prod E
   const exec = listed.body.result.tools.find((tool) => tool.name === "herdr_exec");
   assert.ok(exec.inputSchema.properties.steps);
   assert.equal(exec.inputSchema.properties.steps.maxItems, 16);
+  assert.deepEqual(exec.inputSchema.properties.max_output_bytes, {
+    type: "integer",
+    minimum: 1,
+    maximum: 4194304,
+    description: "Byte cap for the synchronous output window (default 65536, cap 4194304); bytes_total reports the untruncated size and herdr_exec_read resumes the tail.",
+  });
+
+  const inspect = listed.body.result.tools.find((tool) => tool.name === "herdr_inspect");
+  assert.ok(inspect.inputSchema.properties.workspace);
+  assert.deepEqual(inspect.inputSchema.properties.since_cursor, {
+    type: "integer",
+    minimum: 0,
+    description: "Optional change cursor; embeds incremental workspace/agent events since that cursor under view.since.",
+  });
+  assert.deepEqual(inspect.inputSchema.properties.view, {
+    type: "string",
+    enum: ["full", "compact"],
+    description: "Optional projection; compact drops verbose sections while keeping identities and statuses.",
+  });
+
+  const fsRead = listed.body.result.tools.find((tool) => tool.name === "herdr_fs_read");
+  assert.equal(fsRead.inputSchema.required, undefined);
+  assert.equal(fsRead.inputSchema.properties.reads.minItems, 1);
+  assert.equal(fsRead.inputSchema.properties.reads.maxItems, 32);
+  assert.deepEqual(fsRead.inputSchema.properties.reads.items.required, ["path"]);
+
+  const epoch8FsRead = EPOCH8_CONTRACT.tools.find((tool) => tool.name === "herdr_fs_read");
+  assert.deepEqual(epoch8FsRead.inputSchema.required, ["path"]);
+  assert.equal(epoch8FsRead.inputSchema.properties.reads, undefined);
+
+  const targetTools = new Set(["herdr_inspect", "herdr_exec", "herdr_fs_read"]);
+  const nonTargetEpoch9 = EPOCH9_CONTRACT.tools.filter((tool) => !targetTools.has(tool.name));
+  const nonTargetEpoch8 = EPOCH8_CONTRACT.tools.filter((tool) => !targetTools.has(tool.name));
+  assert.equal(nonTargetEpoch9.length, 16);
+  assert.deepEqual(nonTargetEpoch9, nonTargetEpoch8);
 });
 
 test("all 18 workstation contract tools pass the Edge routing boundary", async () => {
@@ -3510,4 +3546,118 @@ test("user cross-device grant audit records bounded fields without params or cre
       `cross_device_grant audit log must not contain ${forbidden}`,
     );
   }
+});
+
+test("user reads full herdr_inspect without deprecated duplicate fields | Given a runtime response containing semantic_judgment and workstation_info.native_migration | When handleMcp serves plain and CallToolResult herdr_inspect responses | Then both deprecated fields are stripped while semantic, top-level native_migration, and non-inspect responses stay intact", async () => {
+  const plainPayload = {
+    ok: true,
+    semantic: { enabled: true },
+    semantic_judgment: { enabled: true },
+    native_migration: { phase: "prod" },
+    workstation_info: {
+      boot_id: "b1",
+      native_migration: { phase: "prod" },
+    },
+  };
+  const plainDeps = deps({
+    forward: async () => new Response(JSON.stringify({
+      status: "ok",
+      completion: { status: "ok", result: plainPayload },
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+  });
+  const plainRes = await handleMcp(req("inspect-plain", "tools/call", {
+    name: "herdr_inspect",
+    arguments: {},
+  }), "w1", plainDeps.value);
+  assert.equal(plainRes.body.result.isError, undefined);
+  assert.equal(Object.hasOwn(plainRes.body.result.structuredContent, "semantic_judgment"), false);
+  assert.equal(Object.hasOwn(plainRes.body.result.structuredContent.workstation_info, "native_migration"), false);
+  assert.deepEqual(plainRes.body.result.structuredContent.semantic, { enabled: true });
+  assert.deepEqual(plainRes.body.result.structuredContent.native_migration, { phase: "prod" });
+  assert.equal(plainRes.body.result.structuredContent.workstation_info.boot_id, "b1");
+  const plainText = JSON.parse(plainRes.body.result.content[0].text);
+  assert.equal(Object.hasOwn(plainText, "semantic_judgment"), false);
+  assert.equal(Object.hasOwn(plainText.workstation_info, "native_migration"), false);
+  assert.deepEqual(plainText.semantic, { enabled: true });
+  assert.deepEqual(plainText.native_migration, { phase: "prod" });
+  assert.deepEqual(plainPayload.semantic_judgment, { enabled: true });
+  assert.deepEqual(plainPayload.workstation_info.native_migration, { phase: "prod" });
+
+  const callToolPayload = {
+    content: [
+      { type: "text", text: JSON.stringify(plainPayload) },
+      { type: "text", text: "plain-non-json" },
+    ],
+    structuredContent: structuredClone(plainPayload),
+  };
+  const callToolDeps = deps({
+    forward: async () => new Response(JSON.stringify({
+      status: "ok",
+      completion: { status: "ok", result: callToolPayload },
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+  });
+  const callToolRes = await handleMcp(req("inspect-call-tool", "tools/call", {
+    name: "herdr_inspect",
+    arguments: {},
+  }), "w1", callToolDeps.value);
+  assert.equal(Object.hasOwn(callToolRes.body.result.structuredContent, "semantic_judgment"), false);
+  assert.equal(Object.hasOwn(callToolRes.body.result.structuredContent.workstation_info, "native_migration"), false);
+  assert.deepEqual(callToolRes.body.result.structuredContent.semantic, { enabled: true });
+  assert.deepEqual(callToolRes.body.result.structuredContent.native_migration, { phase: "prod" });
+  const jsonText = JSON.parse(callToolRes.body.result.content[0].text);
+  assert.equal(Object.hasOwn(jsonText, "semantic_judgment"), false);
+  assert.equal(Object.hasOwn(jsonText.workstation_info, "native_migration"), false);
+  assert.equal(callToolRes.body.result.content[1].text, "plain-non-json");
+  assert.deepEqual(callToolPayload.structuredContent.semantic_judgment, { enabled: true });
+
+  const nonInspectDeps = deps({
+    forward: async () => new Response(JSON.stringify({
+      status: "ok",
+      completion: {
+        status: "ok",
+        result: {
+          semantic_judgment: { kept: true },
+          workstation_info: { native_migration: { kept: true } },
+        },
+      },
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+  });
+  const nonInspectRes = await handleMcp(req("methods-keep", "tools/call", {
+    name: "herdr_methods",
+    arguments: {},
+  }), "w1", nonInspectDeps.value);
+  assert.deepEqual(nonInspectRes.body.result.structuredContent.semantic_judgment, { kept: true });
+  assert.deepEqual(nonInspectRes.body.result.structuredContent.workstation_info.native_migration, { kept: true });
+});
+
+test("user receives fail-closed upgrade error for v7 parameters on pre-v7 runtime | Given WorkstationDO returns HTTP 412 runtime_contract_upgrade_required | When handleMcp forwards herdr_fs_read with reads | Then MCP returns isError with code runtime_contract_upgrade_required, retryable false, and delivery_state not_delivered", async () => {
+  const d = deps({
+    forward: async () => new Response(JSON.stringify({
+      status: "error",
+      error: {
+        ok: false,
+        code: "runtime_contract_upgrade_required",
+        retryable: false,
+        delivery_state: "not_delivered",
+        message: "upgrade required",
+        details: {
+          operation: "herdr_fs_read",
+          active_contract_epoch: 6,
+          required_contract_epoch: 7,
+          unsupported_params: ["reads"],
+        },
+      },
+    }), { status: 412, headers: { "content-type": "application/json" } }),
+  });
+  const res = await handleMcp(req("v7-upgrade-required", "tools/call", {
+    name: "herdr_fs_read",
+    arguments: { reads: [{ path: "/repo/a.txt" }] },
+  }), "w1", d.value);
+  assert.equal(res.body.result.isError, true);
+  assert.equal(res.body.result.structuredContent.code, "runtime_contract_upgrade_required");
+  assert.equal(res.body.result.structuredContent.retryable, false);
+  assert.equal(res.body.result.structuredContent.delivery_state, "not_delivered");
+  assert.equal(res.body.result.structuredContent.details.active_contract_epoch, 6);
+  assert.equal(res.body.result.structuredContent.details.required_contract_epoch, 7);
+  assert.deepEqual(res.body.result.structuredContent.details.unsupported_params, ["reads"]);
 });
