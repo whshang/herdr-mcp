@@ -154,7 +154,7 @@ herdr-mcp scan --refresh --probe
 
 ### Web planner 向けの動的プランニング助言
 
-現在のワークステーション Runtime Execution Contract は epoch 7 / 18 tools、公開 Edge 契約は epoch 8 / 19 actions です。段階的 `herdr_skill` は `herdr_call` 経由で読み取り専用メソッドを公開します：
+現在のワークステーション Runtime Execution Contract は epoch 7 / 18 tools、公開 Edge 契約は epoch 9 / 19 actions です。段階的 `herdr_skill` は `herdr_call` 経由で読み取り専用メソッドを公開します：
 
 ```text
 herdr_call(

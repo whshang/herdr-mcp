@@ -531,13 +531,14 @@ test("user recovers a failed release | Given a previously attested workflow run 
   assert.match(recovery, /validate-release-notes/);
   assert.doesNotMatch(recovery, /--generate-notes/);
 
-  // Source-contract fallback order: current v6, rollback baselines v5/v4, then
+  // Source-contract fallback order: current v7, rollback baselines v6/v5/v4, then
   // the frozen epoch2 base. A v5-only source must recover its real identity.
   const contractFallback = recovery.slice(
-    recovery.indexOf('if git cat-file -e "${source_digest}:contracts/runtime-exec-v6.json"'),
+    recovery.indexOf('if git cat-file -e "${source_digest}:contracts/runtime-exec-v7.json"'),
     recovery.indexOf("source_contract_epoch="),
   );
   for (const [newer, older] of [
+    ["runtime-exec-v7.json", "runtime-exec-v6.json"],
     ["runtime-exec-v6.json", "runtime-exec-v5.json"],
     ["runtime-exec-v5.json", "runtime-exec-v4.json"],
     ["runtime-exec-v4.json", "epoch2.json"],

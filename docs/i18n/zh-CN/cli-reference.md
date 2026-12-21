@@ -154,7 +154,7 @@ herdr-mcp scan --refresh --probe
 
 ### Web planner 的动态规划建议
 
-当前工作站 Runtime Execution Contract 为 epoch 7 / 18 tools，公网 Edge 契约为 epoch 8 / 19 actions。渐进式 `herdr_skill` 通过现有 `herdr_call` 暴露只读方法：
+当前工作站 Runtime Execution Contract 为 epoch 7 / 18 tools，公网 Edge 契约为 epoch 9 / 19 actions。渐进式 `herdr_skill` 通过现有 `herdr_call` 暴露只读方法：
 
 ```text
 herdr_call(
