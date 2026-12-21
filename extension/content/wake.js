@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.270";
+const H2W_CONTENT_VERSION = "0.1.271";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -780,24 +780,19 @@ function normalizeHerdrMentionAlias(value) {
   }
   function composerNorm() { return normText(composerTextRaw()); }
   function composerHasSameWake(text) {
-    const n = normText(text);
-    const cur = composerNorm();
+    const curRaw = typeof ADAPTER.getComposerTextWithoutAppPills === "function"
+      ? ADAPTER.getComposerTextWithoutAppPills()
+      : composerTextRaw();
+    const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
+    const cur = canonical(curRaw);
+    const n = canonical(text);
     if (!cur || !n) return false;
-    if (ADAPTER.policy?.exactComposerMatch === true) {
-      const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
-      return canonical(composerTextRaw()) === canonical(text);
-    }
-    if (ADAPTER.needsMainWorldInsert && mainWorldCommitted(text)) return true;
-    return cur.includes(n.slice(0, 80)) || n.includes(cur.slice(0, 80));
+    return cur === n;
   }
   function isExtensionStaleComposer(curNorm) {
     if (!curNorm) return false;
     if (isHerdrWakeComposerText(curNorm)) return true;
-    if (lastFailedWakeNorm) {
-      const fail = lastFailedWakeNorm.slice(0, 80);
-      const cur = curNorm.slice(0, 80);
-      if (cur.includes(fail) || fail.includes(cur)) return true;
-    }
+    if (lastFailedWakeNorm && curNorm === lastFailedWakeNorm) return true;
     return false;
   }
   async function clearComposer(expectedDraftText = null) {
@@ -2151,7 +2146,7 @@ function normalizeHerdrMentionAlias(value) {
       && typeof ADAPTER.composerHasOnlyAppPills === 'function'
       && ADAPTER.composerHasOnlyAppPills(requiredApps);
     if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {
-      if (ADAPTER.policy?.exactComposerMatch === true) {
+      if (ADAPTER.policy?.exactComposerMatch === true || boundedBrowserActuation) {
         return { ok: false, blocked: "user-typing" };
       }
       if (composerHasSameWake(text)) {
@@ -2326,6 +2321,9 @@ function normalizeHerdrMentionAlias(value) {
         return { ...(await submitWakeText()), resumed: true };
       }
 
+      if (clearBeforeInsert && !isExtensionStaleComposer(composerNorm())) {
+        return { ok: false, blocked: "user-typing" };
+      }
       if (clearBeforeInsert) await clearComposer();
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
 
@@ -2423,24 +2421,16 @@ function normalizeHerdrMentionAlias(value) {
           };
         }
         if (!committedOk) {
-          if (requiredApps.length === 0 && ADAPTER.policy?.exactComposerMatch !== true) {
-            try {
-              const el = ADAPTER.getInputEl();
-              const strip = (node) => { for (const c of [...node.childNodes]) { if (c.nodeType === 3 && c.data.includes(text)) c.remove(); else strip(c); } };
-              if (el) strip(el);
-            } catch (e) {}
-          }
           return {
             ok: false,
+            inserted: false,
             error: "insert-failed",
             requiredApps,
             selectedApps: appSelection.apps || [],
           };
         }
         const submitOutcome = await submitWakeText();
-        return ADAPTER.policy?.exactComposerMatch === true
-          ? { ...submitOutcome, inserted: true }
-          : submitOutcome;
+        return { ...submitOutcome, inserted: true };
       }
 
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
@@ -2481,7 +2471,7 @@ function normalizeHerdrMentionAlias(value) {
         return { ok: false, error: "experimental-site-disabled" };
       }
       setTimeout(() => { if (el) el.style.opacity = oldOpacity ?? ""; }, 600);
-      return submission;
+      return { ...submission, inserted: true };
     } finally {
       if (hadGlobalGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = previousGlobalGuard;
       if (typeof activeWakeSiteEpoch !== "undefined") activeWakeSiteEpoch = null;
@@ -5102,9 +5092,7 @@ function normalizeHerdrMentionAlias(value) {
         }
         let draftCleanup = null;
         const draftCheck = await actuationGuard.verify({ allowRouteChange: creatingSession });
-        const shouldCleanAutomationDraft = ADAPTER.policy?.exactComposerMatch === true
-          ? result?.inserted === true
-          : true;
+        const shouldCleanAutomationDraft = result?.inserted === true;
         if (shouldCleanAutomationDraft && draftCheck.ok && typeof clearAutomationDraft === "function") {
           try { draftCleanup = await clearAutomationDraft(message); } catch (_) { draftCleanup = "clear_failed"; }
         }

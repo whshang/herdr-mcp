@@ -8668,16 +8668,19 @@ impl StateStore {
         }
     }
 
-    /// Digests of recent unaccepted (`uncertain`, `rejected`, or
-    /// `resource_unavailable`) `browser_dispatch.submit` rows on `session_ref`.
-    /// Used only to clear a residual composer draft that provably matches an
-    /// unaccepted Herdr automation dispatch on the same session.
+    /// Digests of recent prior `uncertain` `browser_dispatch.submit` rows on
+    /// `session_ref`, excluding `exclude_dispatch_id` and non-`uncertain`
+    /// (`resource_unavailable` / `rejected`) rows. Used only to clear a
+    /// residual composer draft that provably matches a prior uncertain Herdr
+    /// automation dispatch on the same session.
     pub fn unaccepted_browser_dispatch_digests_for_session(
         &self,
         session_ref: &str,
+        exclude_dispatch_id: &str,
         limit: usize,
     ) -> Result<Vec<(String, Option<String>)>, String> {
         validate_browser_resource_ref(session_ref)?;
+        validate_browser_dispatch_id(exclude_dispatch_id)?;
         let limit = i64::try_from(limit.clamp(1, 16)).unwrap_or(8);
         let mut stmt = self
             .conn
@@ -8685,14 +8688,15 @@ impl StateStore {
                 "SELECT message_digest, message_canonical_digest
                  FROM browser_dispatches
                  WHERE target_session_ref = ?1
+                   AND dispatch_id != ?2
                    AND operation = 'browser_dispatch.submit'
-                   AND delivery_state IN ('uncertain', 'rejected', 'resource_unavailable')
+                   AND delivery_state = 'uncertain'
                  ORDER BY created_at DESC, dispatch_id DESC
-                 LIMIT ?2",
+                 LIMIT ?3",
             )
             .map_err(|error| format!("cannot prepare unaccepted dispatch digest query: {error}"))?;
         let rows = stmt
-            .query_map(params![session_ref, limit], |row| {
+            .query_map(params![session_ref, exclude_dispatch_id, limit], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })
             .map_err(|error| format!("cannot read unaccepted dispatch digests: {error}"))?;
@@ -23315,5 +23319,144 @@ mod bridge_binding_tests {
         bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX)).unwrap();
         unbind_bridge_business_store_for_test(&root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unaccepted_browser_dispatch_digests_excludes_current_and_non_uncertain_rows() {
+        let mut store = StateStore::open(":memory:").unwrap();
+        let ep = store
+            .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                profile_seed: "digest-filter-profile-seed",
+                browser_family: "chrome",
+                extension_version: "0.1.271",
+                observed_at: 10,
+            })
+            .unwrap();
+        store
+            .observe_browser_provider(BrowserProviderObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                adapter_protocol_version: 1,
+                observation_generation: 7,
+                capabilities_json: r#"{"operations":["composer.submit"]}"#,
+                observed_at: 11,
+            })
+            .unwrap();
+        let acct = store
+            .observe_browser_resource(BrowserResourceObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                kind: "account",
+                parent_ref: None,
+                native_identity: "digest-filter-account",
+                display_label: None,
+                observation_generation: 7,
+                observed_at: 12,
+            })
+            .unwrap();
+        let s1 = store
+            .observe_browser_resource(BrowserResourceObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                kind: "session",
+                parent_ref: Some(&acct.resource_ref),
+                native_identity: "digest-filter-session-1",
+                display_label: None,
+                observation_generation: 7,
+                observed_at: 13,
+            })
+            .unwrap();
+        let s2 = store
+            .observe_browser_resource(BrowserResourceObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                kind: "session",
+                parent_ref: Some(&acct.resource_ref),
+                native_identity: "digest-filter-session-2",
+                display_label: None,
+                observation_generation: 7,
+                observed_at: 14,
+            })
+            .unwrap();
+        let insert = |dispatch_id: &str, session_ref: &str, state: &str, digest: &str, ts: i64| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO browser_dispatches(
+                        dispatch_id, endpoint_ref, provider, operation, target_session_ref,
+                        request_digest, message_digest, message_canonical_digest,
+                        required_apps_json, expected_generation, idempotency_key_digest,
+                        delivery_state, created_at, updated_at
+                    ) VALUES (?1, ?2, 'chatgpt', 'browser_dispatch.submit', ?3,
+                        ?1, ?4, ?5, '[]', 7, ?1, ?6, ?7, ?7)",
+                    params![
+                        dispatch_id,
+                        ep.endpoint_ref,
+                        session_ref,
+                        digest,
+                        format!("canon-{digest}"),
+                        state,
+                        ts
+                    ],
+                )
+                .unwrap();
+        };
+
+        let cur_id = "bd_0000000000000000000000000000000000000000000000000000000000000001";
+        let prior_uncertain = "bd_0000000000000000000000000000000000000000000000000000000000000002";
+        let prior_rejected = "bd_0000000000000000000000000000000000000000000000000000000000000003";
+        let prior_unavail = "bd_0000000000000000000000000000000000000000000000000000000000000004";
+        let prior_applied = "bd_0000000000000000000000000000000000000000000000000000000000000005";
+        let foreign_uncertain =
+            "bd_0000000000000000000000000000000000000000000000000000000000000006";
+
+        insert(cur_id, &s1.resource_ref, "uncertain", "dig-current", 50);
+        insert(
+            prior_uncertain,
+            &s1.resource_ref,
+            "uncertain",
+            "dig-uncertain",
+            40,
+        );
+        insert(
+            prior_rejected,
+            &s1.resource_ref,
+            "rejected",
+            "dig-rejected",
+            41,
+        );
+        insert(
+            prior_unavail,
+            &s1.resource_ref,
+            "resource_unavailable",
+            "dig-unavail",
+            42,
+        );
+        insert(
+            prior_applied,
+            &s1.resource_ref,
+            "applied",
+            "dig-applied",
+            43,
+        );
+        insert(
+            foreign_uncertain,
+            &s2.resource_ref,
+            "uncertain",
+            "dig-foreign",
+            44,
+        );
+
+        let digests = store
+            .unaccepted_browser_dispatch_digests_for_session(&s1.resource_ref, cur_id, 8)
+            .unwrap();
+        assert_eq!(
+            digests,
+            vec![(
+                "dig-uncertain".to_owned(),
+                Some("canon-dig-uncertain".to_owned())
+            )]
+        );
     }
 }
