@@ -154,7 +154,7 @@ The scan combines `agent.list`, `server.agent_manifests`, and `herdr agent start
 
 ### Dynamic planning advice for the Web planner
 
-The current workstation Runtime Execution Contract is epoch 7 / 18 tools and the public Edge contract is epoch 8 / 19 actions. The progressive `herdr_skill` bootstrap advertises a read-only local method routed through `herdr_call`:
+The current workstation Runtime Execution Contract is epoch 7 / 18 tools and the public Edge contract is epoch 9 / 19 actions. The progressive `herdr_skill` bootstrap advertises a read-only local method routed through `herdr_call`:
 
 ```text
 herdr_call(

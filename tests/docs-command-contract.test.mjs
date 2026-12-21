@@ -233,22 +233,27 @@ test("user follows built-in Skill and multilingual CLI guidance | Given the herd
     assert.match(webchatDoc, /required_apps/);
 
     const cliDoc = read(`docs/i18n/${locale}/cli-reference.md`);
-    for (const token of ["hm ", "loopback_open", "host migrate --restore-bare", "mcp-stdio", "self-claim", "--direct-only", "epoch 7 / 18 tools"]) {
+    for (const token of ["hm ", "loopback_open", "host migrate --restore-bare", "mcp-stdio", "self-claim", "--direct-only", "epoch 7 / 18 tools", "epoch 9 / 19 actions"]) {
       assert.ok(cliDoc.includes(token), `${locale}/cli-reference.md must document ${token}`);
     }
     assert.doesNotMatch(cliDoc, /\(1\.5 [^)]*\)/);
     assert.doesNotMatch(cliDoc, /epoch 6 \/ 18 tools/);
+    assert.doesNotMatch(cliDoc, /epoch 8 \/ 19 actions/);
 
     const triage = read(`docs/i18n/${locale}/troubleshooting.md`);
     assert.doesNotMatch(triage, /wait`?\/`?events`?\/`?label/);
     assert.doesNotMatch(triage, /epoch 6 \/ 18 tools/);
+    assert.doesNotMatch(triage, /epoch 8 \/ 19 actions/);
     assert.match(triage, /epoch 7 \/ 18 tools/);
+    assert.match(triage, /epoch 9 \/ 19 actions/);
     assert.match(triage, /Windows/);
 
     for (const slug of ["architecture", "runtime-self-upgrade"]) {
       const doc = read(`docs/i18n/${locale}/${slug}.md`);
       assert.doesNotMatch(doc, /epoch 6 \/ 18 tools/);
+      assert.doesNotMatch(doc, /epoch 8 \/ 19 actions/);
       assert.match(doc, /epoch 7 \/ 18 tools/);
+      assert.match(doc, /epoch 9 \/ 19 actions/);
     }
 
     for (const slug of ["terminal-channels", "overview", "platform-support-matrix"]) {

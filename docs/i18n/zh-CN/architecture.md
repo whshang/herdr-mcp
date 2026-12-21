@@ -43,7 +43,7 @@ herdr-mcp 本地服务 (18 个公共工具 · 安全闸门 · 幂等账本)
 
 ## 18 个公共工具与 `herdr_call` 统一扩展面
 
-workstation Runtime Execution Contract 当前为 **epoch 7 / 18 tools**，first-party DEV/PROD 公共 Edge contract 当前为 **epoch 8 / 19 actions**（含 Edge-local `herdr_devices`）；紧邻冻结的 epoch `6` / `5` / `4` / `2` 仅用于有界兼容与回滚，epoch `3` 仅作历史与非 DEV/PROD 基线。
+workstation Runtime Execution Contract 当前为 **epoch 7 / 18 tools**，first-party DEV/PROD 公共 Edge contract 当前为 **epoch 9 / 19 actions**（含 Edge-local `herdr_devices`）；紧邻冻结的 epoch `6` / `5` / `4` / `2` 仅用于有界兼容与回滚，epoch `3` 仅作历史与非 DEV/PROD 基线。
 
 | 类别 | 公共工具 | `none` 独立模式 |
 | --- | --- | --- |
