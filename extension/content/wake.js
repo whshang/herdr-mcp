@@ -679,8 +679,22 @@ function normalizeHerdrMentionAlias(value) {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!(await verifyActiveActuationGuard()).ok) return false;
       if (ADAPTER.policy?.exactComposerMatch === true && attempt === 0) {
-        if (ADAPTER.inputHasContent()) return false;
+        if (ADAPTER.inputHasContent()) {
+          if (insertOptions?.commitMeta) insertOptions.commitMeta.inserted = false;
+          return false;
+        }
+      } else if (attempt === 0 && insertOptions?.rejectPreExisting === true) {
+        const hasPreExisting = typeof ADAPTER.getComposerTextWithoutAppPills === "function"
+          ? ADAPTER.getComposerTextWithoutAppPills() !== ""
+          : ADAPTER.inputHasContent();
+        if (hasPreExisting) {
+          if (insertOptions?.commitMeta) insertOptions.commitMeta.inserted = false;
+          return false;
+        }
       } else if (mainWorldCommitted(text)) {
+        if (attempt === 0 && insertOptions?.commitMeta) {
+          insertOptions.commitMeta.inserted = false;
+        }
         return true;
       }
       if (attempt > 0) console.warn(`[h2w] insertion attempt ${attempt + 1}: "${text.slice(0, 30)}..."`);
@@ -690,6 +704,7 @@ function normalizeHerdrMentionAlias(value) {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!(await verifyActiveActuationGuard()).ok) return false;
       if (!r.ok) return false;
+      if (insertOptions?.commitMeta) insertOptions.commitMeta.inserted = true;
       for (let i = 0; i < 10; i++) {
         await wait(200);
         if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
@@ -800,7 +815,7 @@ function normalizeHerdrMentionAlias(value) {
     if (!(await verifyActiveActuationGuard()).ok) return;
     if (ADAPTER.needsMainWorldInsert) {
       const selector = ADAPTER.getWatchMainWorldSelector();
-      const extraOptions = ADAPTER.policy?.exactComposerMatch === true && typeof expectedDraftText === "string"
+      const extraOptions = typeof expectedDraftText === "string" && expectedDraftText.trim() !== ""
         ? { expectedDraftText }
         : null;
       if (selector) await insertMainWorld("", selector, false, extraOptions);
@@ -1231,7 +1246,8 @@ function normalizeHerdrMentionAlias(value) {
       : composerTextRaw().trim();
     const ours = () => expected !== "" && canonical(currentText()) === expected;
     if (!ours()) return currentText() === "" ? "empty" : "not_ours";
-    await clearComposer(ADAPTER.policy?.exactComposerMatch === true ? message : null);
+    const expectedLiveText = ADAPTER.policy?.exactComposerMatch === true ? message : currentText();
+    await clearComposer(expectedLiveText);
     const deadline = Date.now() + 1500;
     while (currentText() !== "" && Date.now() < deadline) {
       await wait(100);
@@ -2400,12 +2416,18 @@ function normalizeHerdrMentionAlias(value) {
             error: "session-identity-mismatch",
           };
         }
+        const commitMeta = { inserted: null };
+        const commitOptions = {
+          ...(pinnedGeminiConvKey ? { expectedConvKey: pinnedGeminiConvKey } : {}),
+          ...(boundedBrowserActuation || data?.browserSessionCreate === true ? { rejectPreExisting: true } : {}),
+          commitMeta,
+        };
         committedOk = requiredApps.length > 0
           ? await ensureTextAfterComposerAppSelection(text)
           : await ensureCommitted(
               text,
               boundedBrowserActuation ? 1 : 3,
-              pinnedGeminiConvKey ? { expectedConvKey: pinnedGeminiConvKey } : null,
+              commitOptions,
             );
         if (!isWakeCurrent()) {
           return { ok: false, error: "experimental-site-disabled" };
@@ -2430,7 +2452,8 @@ function normalizeHerdrMentionAlias(value) {
           };
         }
         const submitOutcome = await submitWakeText();
-        return { ...submitOutcome, inserted: true };
+        const actuallyInserted = requiredApps.length > 0 ? true : commitMeta.inserted !== false;
+        return { ...submitOutcome, inserted: actuallyInserted };
       }
 
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
@@ -4925,7 +4948,7 @@ function normalizeHerdrMentionAlias(value) {
           if (!clearCheck.ok) {
             return browserUnavailableEvidence(evidence, clearCheck.reason);
           }
-          try { await clearComposer(); } catch (_) {}
+          try { await clearComposer(rawDraft); } catch (_) {}
           const clearDeadline = Date.now() + 1500;
           while (ADAPTER.inputHasContent() && Date.now() < clearDeadline) {
             await wait(100);
@@ -5029,6 +5052,7 @@ function normalizeHerdrMentionAlias(value) {
         return browserRejectedEvidence(evidence, chatGptDispatchBaselineRejectionReason(beforeServer));
       }
       entryConvKey = ADAPTER.name === "chatgpt" ? ADAPTER.getConversationKey() : null;
+      let pendingAutomationDraft = null;
       if (!creatingSession && ADAPTER.policy?.exactComposerMatch !== true) {
         try {
           const outgoingDigests = await providerAcceptanceDigests(message, requiredApps);
@@ -5036,7 +5060,7 @@ function normalizeHerdrMentionAlias(value) {
           if (!afterOutgoingDigestCheck.ok) {
             return browserUnavailableEvidence(evidence, afterOutgoingDigestCheck.reason);
           }
-          globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = {
+          pendingAutomationDraft = {
             convKey: ADAPTER.getConversationKey(),
             raw_sha256: outgoingDigests.accepted_user_text_sha256,
             canonical_sha256: outgoingDigests.accepted_user_text_canonical_sha256,
@@ -5098,6 +5122,8 @@ function normalizeHerdrMentionAlias(value) {
         }
         if (draftCleanup === "cleared" || draftCleanup === "empty") {
           globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
+        } else if (shouldCleanAutomationDraft && pendingAutomationDraft) {
+          globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = pendingAutomationDraft;
         }
         const submitStage = typeof result?.error === "string"
           ? result.error

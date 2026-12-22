@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 
 const rootDir = resolve(import.meta.dirname, "..");
 const wakeSource = readFileSync(resolve(rootDir, "extension/content/wake.js"), "utf8");
+const backgroundSource = readFileSync(resolve(rootDir, "extension/background.js"), "utf8");
 
 function sliceBetween(src, startMarker, endMarker) {
   const start = src.indexOf(startMarker);
@@ -30,6 +31,15 @@ function buildSharedWakeHarness(opts = {}) {
     "async function performBrowserActuationCommand(command) {",
     "\n    evidence.command_accepted = true;",
   );
+  const ensureCommittedSlice = opts.useRealEnsureCommitted
+    ? sliceBetween(
+        wakeSource,
+        "function mainWorldCommitted(text) {",
+        "\n  function isHerdrWakeComposerText(",
+      )
+    : "";
+  const preClearStart = actuationSlice.indexOf("if (ADAPTER.policy?.exactComposerMatch !== true");
+  assert.ok(preClearStart >= 0, "missing pre-clear start in performBrowserActuationCommand");
 
   const state = {
     inputText: opts.initialText ?? "",
@@ -37,6 +47,7 @@ function buildSharedWakeHarness(opts = {}) {
     clearComposerCalls: 0,
     clearDraftCalls: 0,
     ensureCommittedCalls: 0,
+    insertMainWorldCalls: 0,
     submitCalls: 0,
     lastWakeNorm: "",
     lastWakeAt: 0,
@@ -78,7 +89,6 @@ function buildSharedWakeHarness(opts = {}) {
     };
     const composerTextRaw = () => state.inputText;
     const composerNorm = () => normText(composerTextRaw());
-    const mainWorldCommitted = () => false;
     let lastWakeNorm = state.lastWakeNorm;
     let lastWakeAt = state.lastWakeAt;
     let lastFailedWakeNorm = state.lastFailedWakeNorm;
@@ -100,6 +110,16 @@ function buildSharedWakeHarness(opts = {}) {
     const hasRecentUncertainSubmit = () => false;
     const noteUncertainSubmit = () => {};
     const clearUncertainSubmit = () => {};
+    const extractDomNodeTextWithHttpLinks = (el) => el?.innerText || el?.textContent || "";
+    const verifyActiveActuationGuard = async () => ({ ok: true });
+    const isWakeSiteRequestCurrent = () => true;
+    const insertMainWorld = async (text) => {
+      state.insertMainWorldCalls += 1;
+      if (${opts.commitFails === true}) return { ok: false };
+      state.inputText = text;
+      state.textNodeData = text;
+      return { ok: true };
+    };
     const clearComposer = async () => {
       state.clearComposerCalls += 1;
       state.inputText = "";
@@ -107,10 +127,14 @@ function buildSharedWakeHarness(opts = {}) {
     };
     const clearAutomationDraft = async () => {
       state.clearDraftCalls += 1;
+      if (${opts.clearDraftReturns !== undefined}) {
+        return ${JSON.stringify(opts.clearDraftReturns ?? "cleared")};
+      }
       state.inputText = "";
       state.textNodeData = "";
       return "cleared";
     };
+    ${opts.useRealEnsureCommitted ? ensureCommittedSlice : `const mainWorldCommitted = () => false;
     const ensureCommitted = async (text) => {
       state.ensureCommittedCalls += 1;
       if (${opts.commitFails === true}) {
@@ -123,7 +147,7 @@ function buildSharedWakeHarness(opts = {}) {
       state.inputText = text;
       state.textNodeData = text;
       return true;
-    };
+    };`}
     const submitChatGptOnce = async () => {
       state.submitCalls += 1;
       return { ok: false, attempted: false, error: "send-button-missing" };
@@ -170,12 +194,21 @@ function buildSharedWakeHarness(opts = {}) {
       composerHasSameWake,
       isExtensionStaleComposer,
       performWake,
+      ensureCommitted,
       runActuation: async (message) => {
         const params = { message, recoverable_automation_draft_sha256s: [] };
         const command = { operation: "herdr_mcp.browser_dispatch.submit", expected_generation: 1, params };
         const siteEpoch = 1;
         const { requiredApps, expectedGeneration, creatingSession, reasonPrefix, evidence } = readBrowserCommandEnvelope(command);
         ${actuationSlice.slice(actuationSlice.indexOf("let result;"))}
+      },
+      runFullActuation: async (message) => {
+        const params = { message, recoverable_automation_draft_sha256s: [] };
+        const command = { operation: "herdr_mcp.browser_dispatch.submit", expected_generation: 1, params };
+        const siteEpoch = 1;
+        const { requiredApps, expectedGeneration, creatingSession, reasonPrefix, evidence } = readBrowserCommandEnvelope(command);
+        const composerBusyProbe = () => ({ busy: true });
+        ${actuationSlice.slice(preClearStart)}
       },
     };
     `,
@@ -229,4 +262,114 @@ test("user still clears failed automation draft after real insertion on shared a
   assert.equal(state.ensureCommittedCalls, 1);
   assert.equal(state.submitCalls, 1);
   assert.equal(state.clearDraftCalls, 1);
+});
+
+test("user keeps matching draft when prior dispatch failed before insertion on shared adapters | Given two consecutive dispatches where dispatch one fails insert before performWake commits | When dispatch two runs while the user holds matching text | Then last automation draft stays null and dispatch two rejects composer_busy with zero clears", async () => {
+  globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
+  const { state, api } = buildSharedWakeHarness({
+    initialText: "",
+    commitFails: true,
+    onCommitFailText: "",
+  });
+  const first = await api.runFullActuation("user planned prompt");
+  assert.equal(first.rejected, true);
+  assert.equal(first.result?.error, "browser_dispatch_submit_failed");
+  assert.equal(globalThis.__H2W_LAST_AUTOMATION_DRAFT__, null);
+  assert.equal(state.clearDraftCalls, 0);
+
+  state.inputText = "user planned prompt";
+  state.textNodeData = "user planned prompt";
+  const second = await api.runFullActuation("user planned prompt");
+  assert.equal(second.rejected, true);
+  assert.equal(second.result?.error, "browser_dispatch_composer_busy");
+  assert.equal(state.clearComposerCalls, 0);
+  assert.equal(state.inputText, "user planned prompt");
+  globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
+});
+
+test("user never treats pre-existing substring text as inserted in shared ensureCommitted | Given shared adapter composer already containing user text with target as substring | When ensureCommitted runs with rejectPreExisting or performWake browserActuation | Then ensureCommitted returns false and insertMainWorld is never called", async () => {
+  const { state, api } = buildSharedWakeHarness({
+    initialText: "keep prefix retry me suffix",
+    useRealEnsureCommitted: true,
+  });
+  const commitMeta = { inserted: null };
+  const ok = await api.ensureCommitted("retry me", 1, { rejectPreExisting: true, commitMeta });
+  assert.equal(ok, false);
+  assert.equal(commitMeta.inserted, false);
+  assert.equal(state.insertMainWorldCalls, 0);
+  assert.equal(state.inputText, "keep prefix retry me suffix");
+});
+
+test("user verifies expectedDraftText in MAIN world before clearing shared adapters | Given background identity fence and h2wMainWorldInsertText for chatgpt | When live composer text changed before want empty clear runs | Then composer-not-empty is returned and modified draft stays intact", async () => {
+  const fenceSlice = sliceBetween(
+    backgroundSource,
+    "function buildMainWorldIdentityFence(msg, tabId) {",
+    "\n// Must remain self-contained",
+  );
+  const mainWorldSlice = sliceBetween(
+    backgroundSource,
+    "async function h2wMainWorldInsertText(text, selector, append) {",
+    "\n// Commit a contenteditable fill",
+  );
+
+  const buildFenceOnly = new Function(
+    `
+    const tabRegistrationStates = new Map([[1, { activeAccountNativeIdentity: "acct-1" }]]);
+    const browserTabScopes = new Map([[1, { provider: "chatgpt" }]]);
+    ${fenceSlice}
+    return buildMainWorldIdentityFence({
+      site: "chatgpt",
+      expectedConvKey: "https://chatgpt.com/c/shared-test",
+      expectedDraftText: "automation draft",
+    }, 1);
+    `,
+  );
+  const fence = buildFenceOnly();
+  assert.equal(fence.expectedDraftText, "automation draft");
+
+  const evalMainWorld = new Function(
+    "liveText",
+    "identityFence",
+    `
+    let cleared = false;
+    const el = {
+      innerText: liveText,
+      textContent: liveText,
+      offsetParent: {},
+      isConnected: true,
+      focus() {},
+      dispatchEvent() { return true; },
+    };
+    class InputEvent {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init || {});
+      }
+    }
+    const document = {
+      querySelectorAll: () => [el],
+      createRange: () => ({ selectNodeContents() {}, deleteContents() {}, insertNode() {} }),
+      createTextNode: (s) => ({ textContent: s }),
+      execCommand: () => {
+        cleared = true;
+        el.innerText = "";
+        el.textContent = "";
+        return true;
+      },
+    };
+    const window = { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) };
+    const location = { href: "https://chatgpt.com/c/shared-test" };
+    ${mainWorldSlice}
+    return h2wMainWorldInsertText("", "#prompt-textarea", false, identityFence).then((res) => ({ res, cleared }));
+    `,
+  );
+
+  const mismatch = await evalMainWorld("user edited draft", { site: "chatgpt", expectedDraftText: "automation draft" });
+  assert.equal(mismatch.res.ok, false);
+  assert.equal(mismatch.res.error, "composer-not-empty");
+  assert.equal(mismatch.cleared, false);
+
+  const matched = await evalMainWorld("  automation   draft ", { site: "chatgpt", expectedDraftText: "automation draft" });
+  assert.equal(matched.res.ok, true);
+  assert.equal(matched.cleared, true);
 });
