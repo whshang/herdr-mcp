@@ -8751,7 +8751,7 @@ fn browser_dispatch_submit(
     }
 
     let recoverable_digests = store_guard
-        .unaccepted_browser_dispatch_digests_for_session(session_ref, 8)
+        .unaccepted_browser_dispatch_digests_for_session(session_ref, &reserved.dispatch_id, 8)
         .unwrap_or_default();
     let mut actuation_params = params.clone();
     if let Some(object) = actuation_params.as_object_mut() {
@@ -26074,6 +26074,209 @@ mod tests {
             without_required_apps["dispatch"]["accepted_user_message_ref"],
             "provider-user-required-apps"
         );
+    }
+
+    #[test]
+    fn browser_dispatch_submit_recoverable_digests_exclude_current_and_non_uncertain_rows() {
+        use crate::state_store::{
+            BrowserEndpointConsentInput, BrowserEndpointRegistrationInput,
+            BrowserProviderObservationInput, BrowserResourceObservationInput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureActuator {
+            captured_params: Mutex<Option<Value>>,
+        }
+        impl BrowserActuator for CaptureActuator {
+            fn actuate(
+                &self,
+                _operation: &str,
+                params: &Value,
+                expected_generation: i64,
+                _dispatch_id: Option<&str>,
+            ) -> Result<BrowserPostconditionEvidence, String> {
+                *self.captured_params.lock().unwrap() = Some(params.clone());
+                let mut evidence =
+                    BrowserPostconditionEvidence::resource_unavailable(expected_generation);
+                evidence.browser_online = true;
+                evidence.resource_available = true;
+                evidence.rejected = true;
+                evidence.command_accepted = false;
+                Ok(evidence)
+            }
+        }
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let session_ref = {
+            let mut guard = store.lock().unwrap();
+            let endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "recoverable-digest-profile-seed",
+                    browser_family: "chrome",
+                    extension_version: "0.1.271",
+                    observed_at: 10,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 7,
+                    capabilities_json: r#"{"operations":["composer.submit","generation.status"]}"#,
+                    observed_at: 11,
+                })
+                .unwrap();
+            let account = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "recoverable-digest-account",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 12,
+                })
+                .unwrap();
+            let session = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&account.resource_ref),
+                    native_identity: "recoverable-digest-session",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 13,
+                })
+                .unwrap();
+            guard
+                .set_browser_endpoint_consent(BrowserEndpointConsentInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    expected_revision: 0,
+                    webchat_control_allowed: true,
+                    tool_bridge_allowed: false,
+                    tool_bridge_mutation_allowed: false,
+                    observed_at: 14,
+                })
+                .unwrap();
+            session.resource_ref
+        };
+
+        // 1. Seed a rejected dispatch (command_accepted=false => rejected, not uncertain).
+        let rejected_actuator = CaptureActuator {
+            captured_params: Mutex::new(None),
+        };
+        let rejected_res = browser_operation_call_with_grant(
+            &store,
+            "herdr_mcp.browser_dispatch.submit",
+            &json!({
+                "session_ref": session_ref,
+                "message": "rejected prior draft",
+                "expected_generation": 7,
+                "idempotency_key": "recoverable-digest-rejected",
+            }),
+            true,
+            Some(&rejected_actuator),
+        );
+        assert_eq!(
+            rejected_res["dispatch"]["delivery_state"], "rejected",
+            "{rejected_res}"
+        );
+
+        // 2. Seed a resource_unavailable dispatch (actuator = None).
+        let unavail_res = browser_operation_call_with_grant(
+            &store,
+            "herdr_mcp.browser_dispatch.submit",
+            &json!({
+                "session_ref": session_ref,
+                "message": "unavailable prior draft",
+                "expected_generation": 7,
+                "idempotency_key": "recoverable-digest-unavail",
+            }),
+            true,
+            None,
+        );
+        assert_eq!(
+            unavail_res["dispatch"]["delivery_state"], "resource_unavailable",
+            "{unavail_res}"
+        );
+
+        // 3. Seed an uncertain dispatch (command_accepted=true without accepted_message_observed).
+        struct UncertainActuator;
+        impl BrowserActuator for UncertainActuator {
+            fn actuate(
+                &self,
+                _operation: &str,
+                _params: &Value,
+                expected_generation: i64,
+                _dispatch_id: Option<&str>,
+            ) -> Result<BrowserPostconditionEvidence, String> {
+                let mut evidence =
+                    BrowserPostconditionEvidence::resource_unavailable(expected_generation);
+                evidence.browser_online = true;
+                evidence.resource_available = true;
+                evidence.command_accepted = true;
+                Ok(evidence)
+            }
+        }
+        let uncertain_res = browser_operation_call_with_grant(
+            &store,
+            "herdr_mcp.browser_dispatch.submit",
+            &json!({
+                "session_ref": session_ref,
+                "message": "uncertain prior draft",
+                "expected_generation": 7,
+                "idempotency_key": "recoverable-digest-uncertain",
+            }),
+            true,
+            Some(&UncertainActuator),
+        );
+        assert_eq!(
+            uncertain_res["dispatch"]["delivery_state"], "uncertain",
+            "{uncertain_res}"
+        );
+
+        // 4. Current dispatch sees ONLY the prior `uncertain` digest, never its own or rejected/unavail.
+        let current_actuator = CaptureActuator {
+            captured_params: Mutex::new(None),
+        };
+        let _ = browser_operation_call_with_grant(
+            &store,
+            "herdr_mcp.browser_dispatch.submit",
+            &json!({
+                "session_ref": session_ref,
+                "message": "current live message",
+                "expected_generation": 7,
+                "idempotency_key": "recoverable-digest-current",
+            }),
+            true,
+            Some(&current_actuator),
+        );
+        let captured = current_actuator
+            .captured_params
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let raw_list = captured["recoverable_automation_draft_sha256s"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            raw_list.len(),
+            1,
+            "expected only prior uncertain digest: {captured}"
+        );
+        let expected_digest = store
+            .lock()
+            .unwrap()
+            .browser_dispatch(uncertain_res["dispatch"]["dispatch_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .message_digest;
+        assert_eq!(raw_list[0].as_str().unwrap(), expected_digest);
     }
 
     #[test]

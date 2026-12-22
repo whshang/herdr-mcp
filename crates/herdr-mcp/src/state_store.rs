@@ -5303,23 +5303,54 @@ impl StateStore {
             return Ok(None);
         };
 
-        let continuity_id = match resolve_browser_dispatch_work_memory_scope(
-            &self.conn,
-            work_chain_id,
-            &dispatch.provider,
-            &dispatch.target_session_ref,
-        ) {
-            Ok((continuity_id, _, _)) => continuity_id,
-            Err(error) if error.starts_with("work_memory_") => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        if !valid_work_chain_id(work_chain_id) {
+            return Ok(None);
+        }
+        let mut continuity_ids = self
+            .conn
+            .prepare(BROWSER_DISPATCH_ANSWER_SCOPE_SQL)
+            .map_err(|error| format!("cannot prepare browser dispatch answer scope: {error}"))?
+            .query_map(
+                params![
+                    dispatch.provider,
+                    dispatch.target_session_ref,
+                    work_chain_id
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| format!("cannot query browser dispatch answer scope: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("cannot decode browser dispatch answer scope: {error}"))?;
+        if continuity_ids.len() != 1 {
+            return Ok(None);
+        }
+        let continuity_id = continuity_ids.remove(0);
+        let has_ambiguous_sibling: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM continuity_chains
+                     WHERE work_chain_id = ?1
+                       AND status = 'active'
+                       AND continuity_id <> ?2
+                 )",
+                params![work_chain_id, continuity_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| {
+                format!("cannot check browser dispatch work chain ambiguity: {error}")
+            })?
+            != 0;
+        if has_ambiguous_sibling {
+            return Ok(None);
+        }
 
         self.conn
             .query_row(
                 "SELECT t.text
                  FROM continuity_evidence e
                  JOIN continuity_turns t
-                   ON t.continuity_id = e.continuity_id
+                   ON t.continuity_id = ?1
                  WHERE e.continuity_id = ?1
                    AND e.evidence_id = ?2
                    AND e.kind = 'browser_result'
@@ -8637,16 +8668,19 @@ impl StateStore {
         }
     }
 
-    /// Digests of recent unaccepted (`uncertain`, `rejected`, or
-    /// `resource_unavailable`) `browser_dispatch.submit` rows on `session_ref`.
-    /// Used only to clear a residual composer draft that provably matches an
-    /// unaccepted Herdr automation dispatch on the same session.
+    /// Digests of recent prior `uncertain` `browser_dispatch.submit` rows on
+    /// `session_ref`, excluding `exclude_dispatch_id` and non-`uncertain`
+    /// (`resource_unavailable` / `rejected`) rows. Used only to clear a
+    /// residual composer draft that provably matches a prior uncertain Herdr
+    /// automation dispatch on the same session.
     pub fn unaccepted_browser_dispatch_digests_for_session(
         &self,
         session_ref: &str,
+        exclude_dispatch_id: &str,
         limit: usize,
     ) -> Result<Vec<(String, Option<String>)>, String> {
         validate_browser_resource_ref(session_ref)?;
+        validate_browser_dispatch_id(exclude_dispatch_id)?;
         let limit = i64::try_from(limit.clamp(1, 16)).unwrap_or(8);
         let mut stmt = self
             .conn
@@ -8654,14 +8688,15 @@ impl StateStore {
                 "SELECT message_digest, message_canonical_digest
                  FROM browser_dispatches
                  WHERE target_session_ref = ?1
+                   AND dispatch_id != ?2
                    AND operation = 'browser_dispatch.submit'
-                   AND delivery_state IN ('uncertain', 'rejected', 'resource_unavailable')
+                   AND delivery_state = 'uncertain'
                  ORDER BY created_at DESC, dispatch_id DESC
-                 LIMIT ?2",
+                 LIMIT ?3",
             )
             .map_err(|error| format!("cannot prepare unaccepted dispatch digest query: {error}"))?;
         let rows = stmt
-            .query_map(params![session_ref, limit], |row| {
+            .query_map(params![session_ref, exclude_dispatch_id, limit], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })
             .map_err(|error| format!("cannot read unaccepted dispatch digests: {error}"))?;
@@ -9361,6 +9396,17 @@ fn read_browser_dispatch_by_accepted_message(
         _ => Err("browser_dispatch_result_ambiguous".to_owned()),
     }
 }
+
+const BROWSER_DISPATCH_ANSWER_SCOPE_SQL: &str = "SELECT b.continuity_id
+     FROM continuity_provider_bindings b
+     JOIN continuity_chains c
+       ON c.continuity_id = b.continuity_id
+     WHERE b.provider = ?1
+       AND b.session_ref = ?2
+       AND c.work_chain_id = ?3
+       AND c.status = 'active'
+     ORDER BY b.continuity_id, b.account_ref, b.space_ref
+     LIMIT 2";
 
 /// Resolve the single active Continuity chain and provider binding that own a
 /// browser dispatch's Work Chain + provider session scope. Ambiguous or missing
@@ -19818,6 +19864,174 @@ mod tests {
     }
 
     #[test]
+    fn browser_dispatch_result_answer_scope_query_avoids_continuity_chains_scan() {
+        const WORK_CHAIN: &str = "wc_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let mut store = StateStore::open(":memory:").unwrap();
+
+        let plan_sql = format!("EXPLAIN QUERY PLAN {BROWSER_DISPATCH_ANSWER_SCOPE_SQL}");
+        let mut stmt = store.conn.prepare(&plan_sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(["chatgpt", "br_test", WORK_CHAIN], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        drop(stmt);
+        let plan_text = details.join(" | ");
+        assert!(
+            !plan_text.contains("SCAN continuity_chains"),
+            "unexpected full scan of continuity_chains: {plan_text}"
+        );
+        assert!(
+            plan_text.contains("idx_continuity_provider_session"),
+            "expected indexed provider-session lookup: {plan_text}"
+        );
+
+        let (_endpoint_ref, dispatch_id) = applied_submit_fixture(
+            &mut store,
+            Some(WORK_CHAIN),
+            "indexed scope prompt",
+            "indexed-scope-key",
+        );
+        let session_ref = store
+            .browser_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap()
+            .target_session_ref;
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &dispatch_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Applied,
+                generation_owner: Some(7),
+                accepted_user_message_ref: Some("user-msg-idx"),
+                updated_at: 12,
+            })
+            .unwrap();
+        let settled = store
+            .settle_browser_dispatch_result_for_dispatch(
+                &dispatch_id,
+                BrowserDispatchResultInput {
+                    provider: "chatgpt",
+                    session_ref: &session_ref,
+                    expected_generation: 7,
+                    accepted_user_message_ref: "user-msg-idx",
+                    assistant_message_ref: "assistant-msg-idx",
+                    assistant_text: "indexed settled answer",
+                    observed_at: 13,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            Some("indexed settled answer".to_owned())
+        );
+
+        // Inactive chain must fail closed (Ok(None)).
+        store
+            .conn
+            .execute(
+                "UPDATE continuity_chains SET status = 'archived' WHERE work_chain_id = ?1",
+                [WORK_CHAIN],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn browser_dispatch_result_answer_rejects_ambiguous_active_work_chain_across_sessions() {
+        const WORK_CHAIN: &str = "wc_dededededededededededededededede";
+        let mut store = StateStore::open(":memory:").unwrap();
+        let (_endpoint_ref, dispatch_id) = applied_submit_fixture(
+            &mut store,
+            Some(WORK_CHAIN),
+            "multi chain ambiguity prompt",
+            "multi-chain-ambiguity-key",
+        );
+        let session_ref = store
+            .browser_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap()
+            .target_session_ref;
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &dispatch_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Applied,
+                generation_owner: Some(7),
+                accepted_user_message_ref: Some("user-msg-ambig"),
+                updated_at: 12,
+            })
+            .unwrap();
+        let settled = store
+            .settle_browser_dispatch_result_for_dispatch(
+                &dispatch_id,
+                BrowserDispatchResultInput {
+                    provider: "chatgpt",
+                    session_ref: &session_ref,
+                    expected_generation: 7,
+                    accepted_user_message_ref: "user-msg-ambig",
+                    assistant_message_ref: "assistant-msg-ambig",
+                    assistant_text: "ambiguous chain answer",
+                    observed_at: 13,
+                },
+            )
+            .unwrap();
+
+        // Add a second active continuity chain with the same work_chain_id bound
+        // to a different provider session. Even though the (provider, session_ref)
+        // join matches only one chain, the work_chain_id itself is ambiguous and
+        // must fail closed (Ok(None)).
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_chains (
+                     continuity_id, title, status, work_chain_id, created_at, updated_at
+                 ) VALUES ('cnt_sibling_ambig', 'sibling', 'active', ?1, 20, 20)",
+                [WORK_CHAIN],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_provider_bindings (
+                     continuity_id, provider, account_ref, space_ref, session_ref, bound_at
+                 ) VALUES ('cnt_sibling_ambig', 'chatgpt', '', '', 'br_other_session', 20)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            None
+        );
+
+        // Archiving the sibling active chain restores unambiguous ownership.
+        store
+            .conn
+            .execute(
+                "UPDATE continuity_chains SET status = 'archived' WHERE continuity_id = 'cnt_sibling_ambig'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            Some("ambiguous chain answer".to_owned())
+        );
+    }
+
+    #[test]
     fn mark_browser_dispatch_stopped_from_child_never_overwrites_settled_dispatch() {
         const WORK_CHAIN: &str = "wc_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
         let mut store = StateStore::open(":memory:").unwrap();
@@ -23105,5 +23319,144 @@ mod bridge_binding_tests {
         bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX)).unwrap();
         unbind_bridge_business_store_for_test(&root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unaccepted_browser_dispatch_digests_excludes_current_and_non_uncertain_rows() {
+        let mut store = StateStore::open(":memory:").unwrap();
+        let ep = store
+            .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                profile_seed: "digest-filter-profile-seed",
+                browser_family: "chrome",
+                extension_version: "0.1.271",
+                observed_at: 10,
+            })
+            .unwrap();
+        store
+            .observe_browser_provider(BrowserProviderObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                adapter_protocol_version: 1,
+                observation_generation: 7,
+                capabilities_json: r#"{"operations":["composer.submit"]}"#,
+                observed_at: 11,
+            })
+            .unwrap();
+        let acct = store
+            .observe_browser_resource(BrowserResourceObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                kind: "account",
+                parent_ref: None,
+                native_identity: "digest-filter-account",
+                display_label: None,
+                observation_generation: 7,
+                observed_at: 12,
+            })
+            .unwrap();
+        let s1 = store
+            .observe_browser_resource(BrowserResourceObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                kind: "session",
+                parent_ref: Some(&acct.resource_ref),
+                native_identity: "digest-filter-session-1",
+                display_label: None,
+                observation_generation: 7,
+                observed_at: 13,
+            })
+            .unwrap();
+        let s2 = store
+            .observe_browser_resource(BrowserResourceObservationInput {
+                endpoint_ref: &ep.endpoint_ref,
+                provider: "chatgpt",
+                kind: "session",
+                parent_ref: Some(&acct.resource_ref),
+                native_identity: "digest-filter-session-2",
+                display_label: None,
+                observation_generation: 7,
+                observed_at: 14,
+            })
+            .unwrap();
+        let insert = |dispatch_id: &str, session_ref: &str, state: &str, digest: &str, ts: i64| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO browser_dispatches(
+                        dispatch_id, endpoint_ref, provider, operation, target_session_ref,
+                        request_digest, message_digest, message_canonical_digest,
+                        required_apps_json, expected_generation, idempotency_key_digest,
+                        delivery_state, created_at, updated_at
+                    ) VALUES (?1, ?2, 'chatgpt', 'browser_dispatch.submit', ?3,
+                        ?1, ?4, ?5, '[]', 7, ?1, ?6, ?7, ?7)",
+                    params![
+                        dispatch_id,
+                        ep.endpoint_ref,
+                        session_ref,
+                        digest,
+                        format!("canon-{digest}"),
+                        state,
+                        ts
+                    ],
+                )
+                .unwrap();
+        };
+
+        let cur_id = "bd_0000000000000000000000000000000000000000000000000000000000000001";
+        let prior_uncertain = "bd_0000000000000000000000000000000000000000000000000000000000000002";
+        let prior_rejected = "bd_0000000000000000000000000000000000000000000000000000000000000003";
+        let prior_unavail = "bd_0000000000000000000000000000000000000000000000000000000000000004";
+        let prior_applied = "bd_0000000000000000000000000000000000000000000000000000000000000005";
+        let foreign_uncertain =
+            "bd_0000000000000000000000000000000000000000000000000000000000000006";
+
+        insert(cur_id, &s1.resource_ref, "uncertain", "dig-current", 50);
+        insert(
+            prior_uncertain,
+            &s1.resource_ref,
+            "uncertain",
+            "dig-uncertain",
+            40,
+        );
+        insert(
+            prior_rejected,
+            &s1.resource_ref,
+            "rejected",
+            "dig-rejected",
+            41,
+        );
+        insert(
+            prior_unavail,
+            &s1.resource_ref,
+            "resource_unavailable",
+            "dig-unavail",
+            42,
+        );
+        insert(
+            prior_applied,
+            &s1.resource_ref,
+            "applied",
+            "dig-applied",
+            43,
+        );
+        insert(
+            foreign_uncertain,
+            &s2.resource_ref,
+            "uncertain",
+            "dig-foreign",
+            44,
+        );
+
+        let digests = store
+            .unaccepted_browser_dispatch_digests_for_session(&s1.resource_ref, cur_id, 8)
+            .unwrap();
+        assert_eq!(
+            digests,
+            vec![(
+                "dig-uncertain".to_owned(),
+                Some("canon-dig-uncertain".to_owned())
+            )]
+        );
     }
 }

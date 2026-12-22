@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.270";
+const H2W_CONTENT_VERSION = "0.1.271";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -679,8 +679,22 @@ function normalizeHerdrMentionAlias(value) {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!(await verifyActiveActuationGuard()).ok) return false;
       if (ADAPTER.policy?.exactComposerMatch === true && attempt === 0) {
-        if (ADAPTER.inputHasContent()) return false;
+        if (ADAPTER.inputHasContent()) {
+          if (insertOptions?.commitMeta) insertOptions.commitMeta.inserted = false;
+          return false;
+        }
+      } else if (attempt === 0 && insertOptions?.rejectPreExisting === true) {
+        const hasPreExisting = typeof ADAPTER.getComposerTextWithoutAppPills === "function"
+          ? ADAPTER.getComposerTextWithoutAppPills() !== ""
+          : ADAPTER.inputHasContent();
+        if (hasPreExisting) {
+          if (insertOptions?.commitMeta) insertOptions.commitMeta.inserted = false;
+          return false;
+        }
       } else if (mainWorldCommitted(text)) {
+        if (attempt === 0 && insertOptions?.commitMeta) {
+          insertOptions.commitMeta.inserted = false;
+        }
         return true;
       }
       if (attempt > 0) console.warn(`[h2w] insertion attempt ${attempt + 1}: "${text.slice(0, 30)}..."`);
@@ -690,6 +704,7 @@ function normalizeHerdrMentionAlias(value) {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!(await verifyActiveActuationGuard()).ok) return false;
       if (!r.ok) return false;
+      if (insertOptions?.commitMeta) insertOptions.commitMeta.inserted = true;
       for (let i = 0; i < 10; i++) {
         await wait(200);
         if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
@@ -780,24 +795,19 @@ function normalizeHerdrMentionAlias(value) {
   }
   function composerNorm() { return normText(composerTextRaw()); }
   function composerHasSameWake(text) {
-    const n = normText(text);
-    const cur = composerNorm();
+    const curRaw = typeof ADAPTER.getComposerTextWithoutAppPills === "function"
+      ? ADAPTER.getComposerTextWithoutAppPills()
+      : composerTextRaw();
+    const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
+    const cur = canonical(curRaw);
+    const n = canonical(text);
     if (!cur || !n) return false;
-    if (ADAPTER.policy?.exactComposerMatch === true) {
-      const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
-      return canonical(composerTextRaw()) === canonical(text);
-    }
-    if (ADAPTER.needsMainWorldInsert && mainWorldCommitted(text)) return true;
-    return cur.includes(n.slice(0, 80)) || n.includes(cur.slice(0, 80));
+    return cur === n;
   }
   function isExtensionStaleComposer(curNorm) {
     if (!curNorm) return false;
     if (isHerdrWakeComposerText(curNorm)) return true;
-    if (lastFailedWakeNorm) {
-      const fail = lastFailedWakeNorm.slice(0, 80);
-      const cur = curNorm.slice(0, 80);
-      if (cur.includes(fail) || fail.includes(cur)) return true;
-    }
+    if (lastFailedWakeNorm && curNorm === lastFailedWakeNorm) return true;
     return false;
   }
   async function clearComposer(expectedDraftText = null) {
@@ -805,7 +815,7 @@ function normalizeHerdrMentionAlias(value) {
     if (!(await verifyActiveActuationGuard()).ok) return;
     if (ADAPTER.needsMainWorldInsert) {
       const selector = ADAPTER.getWatchMainWorldSelector();
-      const extraOptions = ADAPTER.policy?.exactComposerMatch === true && typeof expectedDraftText === "string"
+      const extraOptions = typeof expectedDraftText === "string" && expectedDraftText.trim() !== ""
         ? { expectedDraftText }
         : null;
       if (selector) await insertMainWorld("", selector, false, extraOptions);
@@ -1236,7 +1246,8 @@ function normalizeHerdrMentionAlias(value) {
       : composerTextRaw().trim();
     const ours = () => expected !== "" && canonical(currentText()) === expected;
     if (!ours()) return currentText() === "" ? "empty" : "not_ours";
-    await clearComposer(ADAPTER.policy?.exactComposerMatch === true ? message : null);
+    const expectedLiveText = ADAPTER.policy?.exactComposerMatch === true ? message : currentText();
+    await clearComposer(expectedLiveText);
     const deadline = Date.now() + 1500;
     while (currentText() !== "" && Date.now() < deadline) {
       await wait(100);
@@ -2151,7 +2162,7 @@ function normalizeHerdrMentionAlias(value) {
       && typeof ADAPTER.composerHasOnlyAppPills === 'function'
       && ADAPTER.composerHasOnlyAppPills(requiredApps);
     if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {
-      if (ADAPTER.policy?.exactComposerMatch === true) {
+      if (ADAPTER.policy?.exactComposerMatch === true || boundedBrowserActuation) {
         return { ok: false, blocked: "user-typing" };
       }
       if (composerHasSameWake(text)) {
@@ -2326,6 +2337,9 @@ function normalizeHerdrMentionAlias(value) {
         return { ...(await submitWakeText()), resumed: true };
       }
 
+      if (clearBeforeInsert && !isExtensionStaleComposer(composerNorm())) {
+        return { ok: false, blocked: "user-typing" };
+      }
       if (clearBeforeInsert) await clearComposer();
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
 
@@ -2402,12 +2416,18 @@ function normalizeHerdrMentionAlias(value) {
             error: "session-identity-mismatch",
           };
         }
+        const commitMeta = { inserted: null };
+        const commitOptions = {
+          ...(pinnedGeminiConvKey ? { expectedConvKey: pinnedGeminiConvKey } : {}),
+          ...(boundedBrowserActuation || data?.browserSessionCreate === true ? { rejectPreExisting: true } : {}),
+          commitMeta,
+        };
         committedOk = requiredApps.length > 0
           ? await ensureTextAfterComposerAppSelection(text)
           : await ensureCommitted(
               text,
               boundedBrowserActuation ? 1 : 3,
-              pinnedGeminiConvKey ? { expectedConvKey: pinnedGeminiConvKey } : null,
+              commitOptions,
             );
         if (!isWakeCurrent()) {
           return { ok: false, error: "experimental-site-disabled" };
@@ -2423,24 +2443,17 @@ function normalizeHerdrMentionAlias(value) {
           };
         }
         if (!committedOk) {
-          if (requiredApps.length === 0 && ADAPTER.policy?.exactComposerMatch !== true) {
-            try {
-              const el = ADAPTER.getInputEl();
-              const strip = (node) => { for (const c of [...node.childNodes]) { if (c.nodeType === 3 && c.data.includes(text)) c.remove(); else strip(c); } };
-              if (el) strip(el);
-            } catch (e) {}
-          }
           return {
             ok: false,
+            inserted: false,
             error: "insert-failed",
             requiredApps,
             selectedApps: appSelection.apps || [],
           };
         }
         const submitOutcome = await submitWakeText();
-        return ADAPTER.policy?.exactComposerMatch === true
-          ? { ...submitOutcome, inserted: true }
-          : submitOutcome;
+        const actuallyInserted = requiredApps.length > 0 ? true : commitMeta.inserted !== false;
+        return { ...submitOutcome, inserted: actuallyInserted };
       }
 
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
@@ -2481,7 +2494,7 @@ function normalizeHerdrMentionAlias(value) {
         return { ok: false, error: "experimental-site-disabled" };
       }
       setTimeout(() => { if (el) el.style.opacity = oldOpacity ?? ""; }, 600);
-      return submission;
+      return { ...submission, inserted: true };
     } finally {
       if (hadGlobalGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = previousGlobalGuard;
       if (typeof activeWakeSiteEpoch !== "undefined") activeWakeSiteEpoch = null;
@@ -4935,7 +4948,7 @@ function normalizeHerdrMentionAlias(value) {
           if (!clearCheck.ok) {
             return browserUnavailableEvidence(evidence, clearCheck.reason);
           }
-          try { await clearComposer(); } catch (_) {}
+          try { await clearComposer(rawDraft); } catch (_) {}
           const clearDeadline = Date.now() + 1500;
           while (ADAPTER.inputHasContent() && Date.now() < clearDeadline) {
             await wait(100);
@@ -5039,6 +5052,7 @@ function normalizeHerdrMentionAlias(value) {
         return browserRejectedEvidence(evidence, chatGptDispatchBaselineRejectionReason(beforeServer));
       }
       entryConvKey = ADAPTER.name === "chatgpt" ? ADAPTER.getConversationKey() : null;
+      let pendingAutomationDraft = null;
       if (!creatingSession && ADAPTER.policy?.exactComposerMatch !== true) {
         try {
           const outgoingDigests = await providerAcceptanceDigests(message, requiredApps);
@@ -5046,7 +5060,7 @@ function normalizeHerdrMentionAlias(value) {
           if (!afterOutgoingDigestCheck.ok) {
             return browserUnavailableEvidence(evidence, afterOutgoingDigestCheck.reason);
           }
-          globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = {
+          pendingAutomationDraft = {
             convKey: ADAPTER.getConversationKey(),
             raw_sha256: outgoingDigests.accepted_user_text_sha256,
             canonical_sha256: outgoingDigests.accepted_user_text_canonical_sha256,
@@ -5102,14 +5116,14 @@ function normalizeHerdrMentionAlias(value) {
         }
         let draftCleanup = null;
         const draftCheck = await actuationGuard.verify({ allowRouteChange: creatingSession });
-        const shouldCleanAutomationDraft = ADAPTER.policy?.exactComposerMatch === true
-          ? result?.inserted === true
-          : true;
+        const shouldCleanAutomationDraft = result?.inserted === true;
         if (shouldCleanAutomationDraft && draftCheck.ok && typeof clearAutomationDraft === "function") {
           try { draftCleanup = await clearAutomationDraft(message); } catch (_) { draftCleanup = "clear_failed"; }
         }
         if (draftCleanup === "cleared" || draftCleanup === "empty") {
           globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
+        } else if (shouldCleanAutomationDraft && pendingAutomationDraft) {
+          globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = pendingAutomationDraft;
         }
         const submitStage = typeof result?.error === "string"
           ? result.error
