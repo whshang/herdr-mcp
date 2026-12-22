@@ -3337,7 +3337,7 @@ fn legacy_worker_swap_committed(job: &UpdateJobRecord, current_version: &str) ->
     legacy_worker_update_detail(job.detail.as_deref()) && job.version == current_version
 }
 
-pub(crate) const STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.5.2/runtime-manifest.json";
+pub(crate) const STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.6.0/runtime-manifest.json";
 
 // Stock v1.4.1 `update_status_view` (`v1.4.1:updater.rs:2853-2860`) hardcodes top-level
 // `next_action` to `"herdr-mcp update apply"` or `"herdr-mcp worker update"` without reading
