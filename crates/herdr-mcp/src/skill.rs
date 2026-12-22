@@ -847,6 +847,11 @@ mod tests {
 
     #[test]
     fn runtime_status_is_compacted_and_never_echoes_extra_fields() {
+        let _guard = crate::test_env::lock();
+        let prev = env::var_os("HERDR_MCP_RUNTIME_GENERATION");
+        unsafe {
+            env::remove_var("HERDR_MCP_RUNTIME_GENERATION");
+        }
         let config = config();
         fs::write(
             &config.runtime_status_path,
@@ -854,6 +859,10 @@ mod tests {
         )
         .unwrap();
         let runtime = runtime_context(&config);
+        match prev {
+            Some(val) => unsafe { env::set_var("HERDR_MCP_RUNTIME_GENERATION", val) },
+            None => unsafe { env::remove_var("HERDR_MCP_RUNTIME_GENERATION") },
+        }
         assert_eq!(runtime["runtime_generation"]["active_generation"], "g2");
         assert_eq!(runtime["active_runtime"]["generation"], "g2");
         assert_eq!(
