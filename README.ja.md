@@ -131,6 +131,13 @@ herdr-mcp update
 
 `herdr-mcp update` は署名付き GitHub Release マニフェストと Sigstore ビルド証明を検証してロールバック可能な更新を適用します。Fleet Worker のバージョン差分が通知された場合は、別途 `herdr-mcp worker update` を実行します。
 
+導入済みバージョン別のアップデート手順（詳細は [v1.7.1](docs/releases/v1.7.1.md) / [v1.6.0](docs/releases/v1.6.0.md) / [v1.4.1](docs/releases/v1.4.1.md) のリリースノート参照）：
+
+- **`v1.5.4` / `v1.6.0` / `v1.7.0` → 最新版（macOS / Linux）**：そのまま `herdr-mcp update` を実行します。
+- **`v1.4.1`（旧分割ランタイム）または `v1.5.0`–`v1.5.3` → 最新版**：保持されている `v1.6.0` ブリッジを経由してから最新版へ更新します：
+  `herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.6.0/runtime-manifest.json` → `herdr-mcp update apply`
+- **`< v1.4.1` または Windows**：[GitHub Releases](https://github.com/whshang/herdr-mcp/releases/latest) から最新版を手動ダウンロードして証明を検証後に導入してください（Windows はサインイン済みデスクトップセッションで `herdr-mcp.exe service install` を実行）。
+
 macOS Apple Silicon、Linux x86_64、Linux ARM64 は Production。Windows x86_64 / ARM64 は現在 Candidate。WSL は未対応です。
 
 [Platform support](docs/i18n/ja/platform-support-matrix.md) · [自己更新ガイド](docs/i18n/ja/runtime-self-upgrade.md) · [CLI reference](docs/i18n/ja/cli-reference.md) · [全ドキュメント](https://whshang.github.io/herdr-mcp/ja/)

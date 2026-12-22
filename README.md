@@ -139,6 +139,13 @@ herdr-mcp update
 
 `herdr-mcp update` 会自动验证 GitHub Release 签名清单与 Sigstore 构建证明并完成可回滚更新；若提示 Fleet Worker 版本落后，再单独运行 `herdr-mcp worker update` 原地同步 Worker。
 
+按当前已安装版本的升级路径（详见 [v1.7.1](docs/releases/v1.7.1.md) / [v1.6.0](docs/releases/v1.6.0.md) / [v1.4.1](docs/releases/v1.4.1.md) 发布说明）：
+
+- **`v1.5.4` / `v1.6.0` / `v1.7.0` → 最新版（macOS / Linux）**：直接运行 `herdr-mcp update`（自动直达最新正式版）。
+- **`v1.4.1`（老分体架构）或 `v1.5.0`–`v1.5.3` → 最新版**：先经过保留的 `v1.6.0` 桥接版本，再自动升级：
+  `herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.6.0/runtime-manifest.json` → `herdr-mcp update apply`
+- **`< v1.4.1` 或 Windows**：从 [GitHub Releases](https://github.com/whshang/herdr-mcp/releases/latest) 手工下载最新版本、校验构建证明后安装（Windows 在桌面会话运行 `herdr-mcp.exe service install`）。
+
 macOS Apple Silicon、Linux x86_64 和 Linux ARM64 为 Production。Windows x86_64 / ARM64 当前为 Candidate。WSL 不在支持范围。
 
 [平台支持](docs/i18n/zh-CN/platform-support-matrix.md) · [自更新说明](docs/i18n/zh-CN/runtime-self-upgrade.md) · [CLI 参考](docs/i18n/zh-CN/cli-reference.md) · [完整文档](https://whshang.github.io/herdr-mcp/zh-CN/)
