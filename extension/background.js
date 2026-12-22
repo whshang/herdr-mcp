@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.270";
+const H2W_SCRIPT_VERSION = "0.1.271";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -4030,7 +4030,8 @@ function buildMainWorldIdentityFence(msg, tabId) {
   const expectedConvKey = typeof msg?.expectedConvKey === "string" && msg.expectedConvKey.trim()
     ? msg.expectedConvKey.trim()
     : (typeof msg?.convKey === "string" && msg.convKey.trim() ? msg.convKey.trim() : null);
-  const expectedDraftText = site === "gemini" && typeof msg?.expectedDraftText === "string"
+  const expectedDraftText = typeof msg?.expectedDraftText === "string"
+      && (site === "gemini" || msg.expectedDraftText.trim() !== "")
     ? msg.expectedDraftText
     : null;
   if (!expectedSessionRef && !expectedAccountRef && !expectedAccountNativeIdentity) {
@@ -4054,7 +4055,7 @@ function buildMainWorldIdentityFence(msg, tabId) {
     expectedAccountNativeIdentity: expectedAccountNativeIdentity || null,
     requireAccountIdentity: accountIsolatedSite,
     requireUniqueInput: site === "gemini",
-    ...(site === "gemini" ? { expectedDraftText } : {}),
+    ...(expectedDraftText !== null ? { expectedDraftText } : {}),
     timeoutMs: 1500,
   };
 }
@@ -13853,6 +13854,18 @@ async function h2wMainWorldInsertText(text, selector, append) {
         if (!expectedDraft || existingText !== expectedDraft) {
           return { ok: false, error: "composer-not-empty" };
         }
+      }
+    } else if (!append && want === "" && typeof identityFence?.expectedDraftText === "string" && identityFence.expectedDraftText.trim() !== "") {
+      const existingText = String(el.innerText || el.textContent || "")
+        .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const expectedDraft = String(identityFence.expectedDraftText || "")
+        .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (existingText !== "" && (!expectedDraft || existingText !== expectedDraft)) {
+        return { ok: false, error: "composer-not-empty" };
       }
     }
     el.focus();
