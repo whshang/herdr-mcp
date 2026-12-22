@@ -131,6 +131,13 @@ herdr-mcp update
 
 `herdr-mcp update` verifies the signed GitHub Release manifest and Sigstore build provenance before committing a rollback-safe Runtime update; run `herdr-mcp worker update` separately when `update status` reports Fleet Worker drift.
 
+Upgrade paths by installed version (details in [v1.7.1](docs/releases/v1.7.1.md), [v1.6.0](docs/releases/v1.6.0.md), and [v1.4.1](docs/releases/v1.4.1.md) release notes):
+
+- **`v1.5.4` / `v1.6.0` / `v1.7.0` -> Latest (macOS / Linux)**: Run `herdr-mcp update` directly.
+- **`v1.4.1` (legacy split runtime) or `v1.5.0`–`v1.5.3` -> Latest**: Step through the retained `v1.6.0` bridge first, then update to latest:
+  `herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.6.0/runtime-manifest.json` -> `herdr-mcp update apply`
+- **`< v1.4.1` or Windows**: Manually download and verify the latest binary from [GitHub Releases](https://github.com/whshang/herdr-mcp/releases/latest) (on Windows, run `herdr-mcp.exe service install` in a signed-in desktop session).
+
 macOS Apple Silicon, Linux x86_64, and Linux ARM64 are Production. Windows x86_64 / ARM64 are currently Candidate. WSL is unsupported.
 
 [Platform support](docs/i18n/en/platform-support-matrix.md) · [Self-upgrade](docs/i18n/en/runtime-self-upgrade.md) · [CLI reference](docs/i18n/en/cli-reference.md) · [Full documentation](https://whshang.github.io/herdr-mcp/)
