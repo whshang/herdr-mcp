@@ -2566,12 +2566,18 @@ mod tests {
             "herdr_mcp.terminal.search",
             "hc keys <t> enter",
             "<hc from=",
+            "<hc from=\"$HC_TERMINAL_ID\">",
+            "bare shell",
         ] {
             assert!(
                 runtime_ref.contains(required),
                 "references/herdr-runtime.md missing required guidance: {required}"
             );
         }
+        assert!(
+            !runtime_ref.contains("Never wrap CLI-sent commands"),
+            "references/herdr-runtime.md must not contain the old blanket <hc from> ban"
+        );
 
         let main_skill = fs::read_to_string(repo_root.join(SOURCE_ROOT).join("SKILL.md")).unwrap();
         for required in [
