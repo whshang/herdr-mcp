@@ -5325,6 +5325,25 @@ impl StateStore {
             return Ok(None);
         }
         let continuity_id = continuity_ids.remove(0);
+        let has_ambiguous_sibling: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM continuity_chains
+                     WHERE work_chain_id = ?1
+                       AND status = 'active'
+                       AND continuity_id <> ?2
+                 )",
+                params![work_chain_id, continuity_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| {
+                format!("cannot check browser dispatch work chain ambiguity: {error}")
+            })?
+            != 0;
+        if has_ambiguous_sibling {
+            return Ok(None);
+        }
 
         self.conn
             .query_row(
@@ -19920,6 +19939,91 @@ mod tests {
                 .browser_dispatch_result_answer(&settled.dispatch)
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn browser_dispatch_result_answer_rejects_ambiguous_active_work_chain_across_sessions() {
+        const WORK_CHAIN: &str = "wc_dededededededededededededededede";
+        let mut store = StateStore::open(":memory:").unwrap();
+        let (_endpoint_ref, dispatch_id) = applied_submit_fixture(
+            &mut store,
+            Some(WORK_CHAIN),
+            "multi chain ambiguity prompt",
+            "multi-chain-ambiguity-key",
+        );
+        let session_ref = store
+            .browser_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap()
+            .target_session_ref;
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &dispatch_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Applied,
+                generation_owner: Some(7),
+                accepted_user_message_ref: Some("user-msg-ambig"),
+                updated_at: 12,
+            })
+            .unwrap();
+        let settled = store
+            .settle_browser_dispatch_result_for_dispatch(
+                &dispatch_id,
+                BrowserDispatchResultInput {
+                    provider: "chatgpt",
+                    session_ref: &session_ref,
+                    expected_generation: 7,
+                    accepted_user_message_ref: "user-msg-ambig",
+                    assistant_message_ref: "assistant-msg-ambig",
+                    assistant_text: "ambiguous chain answer",
+                    observed_at: 13,
+                },
+            )
+            .unwrap();
+
+        // Add a second active continuity chain with the same work_chain_id bound
+        // to a different provider session. Even though the (provider, session_ref)
+        // join matches only one chain, the work_chain_id itself is ambiguous and
+        // must fail closed (Ok(None)).
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_chains (
+                     continuity_id, title, status, work_chain_id, created_at, updated_at
+                 ) VALUES ('cnt_sibling_ambig', 'sibling', 'active', ?1, 20, 20)",
+                [WORK_CHAIN],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_provider_bindings (
+                     continuity_id, provider, account_ref, space_ref, session_ref, bound_at
+                 ) VALUES ('cnt_sibling_ambig', 'chatgpt', '', '', 'br_other_session', 20)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            None
+        );
+
+        // Archiving the sibling active chain restores unambiguous ownership.
+        store
+            .conn
+            .execute(
+                "UPDATE continuity_chains SET status = 'archived' WHERE continuity_id = 'cnt_sibling_ambig'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            Some("ambiguous chain answer".to_owned())
         );
     }
 

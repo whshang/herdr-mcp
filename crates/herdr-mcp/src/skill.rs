@@ -438,7 +438,12 @@ fn runtime_context(config: &SkillConfig) -> Value {
     let live_generation = env::var("HERDR_MCP_RUNTIME_GENERATION")
         .ok()
         .map(|raw| raw.trim().to_owned())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let exe = env::current_exe().ok()?;
+            let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+            infer_live_generation_from_exe(Some(&canonical))
+        });
     let runtime_generation = resolve_runtime_generation_status(
         runtime_status.as_ref(),
         live_generation.as_deref(),
@@ -496,6 +501,21 @@ fn status_active_runtime_version(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|version| !version.is_empty())
+        .map(str::to_owned)
+}
+
+fn infer_live_generation_from_exe(exe_path: Option<&Path>) -> Option<String> {
+    let exe_path = exe_path?;
+    let gen_dir = exe_path.parent()?;
+    let generations_dir = gen_dir.parent()?;
+    if generations_dir.file_name().and_then(|name| name.to_str()) != Some("generations") {
+        return None;
+    }
+    gen_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|gen_id| !gen_id.is_empty())
         .map(str::to_owned)
 }
 
@@ -927,6 +947,89 @@ mod tests {
             None => unsafe { env::remove_var("HERDR_MCP_RUNTIME_GENERATION") },
         }
         fs::remove_dir_all(config.runtime_status_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn infer_live_generation_from_exe_handles_unix_windows_and_non_generation_paths() {
+        assert_eq!(
+            infer_live_generation_from_exe(Some(Path::new(
+                "/Users/demo/.config/herdr-mcp/runtime/generations/rust-abc123/herdr-mcp"
+            ))),
+            Some("rust-abc123".to_owned())
+        );
+        assert_eq!(
+            infer_live_generation_from_exe(Some(Path::new(
+                "C:/Users/demo/.config/herdr-mcp/runtime/generations/rust-win456/herdr-mcp.exe"
+            ))),
+            Some("rust-win456".to_owned())
+        );
+        assert_eq!(
+            infer_live_generation_from_exe(Some(Path::new("/repo/target/debug/herdr-mcp"))),
+            None
+        );
+        assert_eq!(infer_live_generation_from_exe(None), None);
+    }
+
+    #[test]
+    fn resolve_runtime_generation_status_covers_missing_env_same_version_and_conflicts() {
+        // 1) Missing env + exe-inferred live generation supersedes same-version different generation.
+        let same_version_stale = json!({
+            "manager": {
+                "active_generation": "rust-oldgen",
+                "generations": [
+                    { "generation": "rust-oldgen", "validation": { "runtime_version": "1.7.1" } }
+                ]
+            }
+        });
+        assert_eq!(
+            resolve_runtime_generation_status(
+                Some(&same_version_stale),
+                Some("rust-newgen"),
+                "1.7.1"
+            ),
+            json!({
+                "active_generation": "rust-newgen",
+                "stale_status_file": true,
+            })
+        );
+
+        // 2) Missing env + exe-inferred live generation supersedes status file lacking version evidence.
+        let missing_version = json!({
+            "manager": {
+                "active_generation": "rust-oldgen"
+            }
+        });
+        assert_eq!(
+            resolve_runtime_generation_status(Some(&missing_version), Some("rust-newgen"), "1.7.1"),
+            json!({
+                "active_generation": "rust-newgen",
+                "stale_status_file": true,
+            })
+        );
+
+        // 3) Conflicting live_generation vs matching-version status file -> live_generation wins.
+        assert_eq!(
+            resolve_runtime_generation_status(
+                Some(&same_version_stale),
+                Some("rust-override"),
+                "1.7.1"
+            ),
+            json!({
+                "active_generation": "rust-override",
+                "stale_status_file": true,
+            })
+        );
+
+        // 4) Missing env + no live generation + missing version -> preserves compacted status.
+        assert_eq!(
+            resolve_runtime_generation_status(Some(&missing_version), None, "1.7.1"),
+            json!({
+                "active_generation": "rust-oldgen",
+                "previous_generation": Value::Null,
+                "last_good_generation": Value::Null,
+                "transition_seq": Value::Null,
+            })
+        );
     }
 
     #[test]
