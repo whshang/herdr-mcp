@@ -1650,10 +1650,9 @@ test("a device may revoke only itself with its exact credential", async () => {
 
   const reconnect = await worker.fetch(wsRequest(a.workstation_id, a.device_secret), env);
   assert.equal(reconnect.status, 401);
-  // Authentication may refresh the execution fence, then revoke must issue the
-  // teardown kill-switch. The revoked credential never reaches a websocket handoff.
+  // HTTP self-auth does not push execution fences; revoke must still issue the
+  // pre-commit fence and teardown kill-switch. The revoked credential never reaches a websocket handoff.
   assert.deepEqual(forwarded, [
-    "/internal/execution-fence", // successful self-auth refresh
     "/internal/execution-fence", // revoke must fence execution before registry commit
     "/internal/revoke",          // then close/persist the historical kill-switch
   ]);
