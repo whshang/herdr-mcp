@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.7.3 — 2026-12-23
+
+> 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.3.md](docs/releases/v1.7.3.md)。本版本基于 `main`（`cc83602b`），围绕常驻运行时内存、SQLite 空间膨胀、磁盘日志/备份残留与二进制体积进行系统性瘦身（保持 `state_schema: 16` 与 `config.json` 向后兼容）。
+
+- **HANDOFF-first `work_events` 源头过滤、分级保留与 SQLite 空间/内存治理（#1385）：** 过滤只读工具调用（`herdr_fs_read`/`grep`/`list`、`read_file`、`glob` 等）与轮询命令（`hc wait`/`read`/`list`/`status`、`sleep`），合并连续重复事件；将噪音工具/命令事件保留期收紧至 `7` 天（保留 `user_prompt`/`assistant_summary`/`edit`/`git`/`dispatch` `30` 天）；开启 `cache_size = -2000`（2 MB）、`wal_autocheckpoint = 250`（1 MB）、新库 `auto_vacuum = INCREMENTAL`、旧库一次性 `VACUUM` 迁移、每日 `incremental_vacuum(512)` + `wal_checkpoint(TRUNCATE)` + `shrink_memory`，空转 tick 过期清理节流至 `1` 小时，并在 macOS 压缩/维护后触发 `malloc_zone_pressure_relief`。
+- **磁盘备份、运行时日志与更新作业目录轮转清理（#1386）：** 为 `native/backups` 增加保留策略（仅保留 14 天内最新 3 份，始终保护 `rollback.json`/`pending.json` 引用）；新增 `log_rotate.rs` 对 `server.log`（5 MiB×2）与 `health-watchdog.log`（2 MiB×2）执行 copy-truncate 轮转；对 `update/jobs/upd-*` 终态（`succeeded`/`failed`/`canceled`）及超 24h 孤儿目录在启动与 `update auto` 时自动清理。
+- **二进制瘦身（#1387）：** 在 `[profile.release]` 启用 `panic = "abort"` 并让冷路径 TLS/Sigstore 依赖（`aws-lc-sys`/`aws-lc-rs`/`rustls-webpki`/`sigstore-crypto`/`sigstore-verify`）继承 `opt-level = "z"`（启用 `OPENSSL_SMALL`），同时完成 `image`/`reqwest`/`icu_normalizer` 特性审计。
+
 ## v1.7.2 — 2026-12-23
 
 > 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.2.md](docs/releases/v1.7.2.md)。本版本基于 `main`（`172dc4e6`），将 Cloudflare Durable Objects 请求量压降 ~85%（Edge 侧 `1A+1B+1C+1D` 与客户端 `2A+2B` 调优）、将生产 Edge 切换为 `DEVICE_AUTH_MODE="enforce"`、修复 Windows 运行时状态陈旧与 WebChat 作用域索引、加固扩展共享草稿清理（`0.1.271`），并完善跨版本升级指引与协作规则。
