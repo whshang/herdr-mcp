@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const WORK_SUMMARY_MAX_CHARS: usize = 300;
 pub(crate) const WORK_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub(crate) const WORK_NOISY_EVENT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const STORAGE_MAINTENANCE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+const META_LAST_STORAGE_MAINTENANCE_MS: &str = "last_storage_maintenance_ms";
+const META_LAST_EXPIRED_WORK_SWEEP_MS: &str = "last_expired_work_sweep_ms";
 
 const WORK_JOURNAL_AUXILIARY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS work_events (
@@ -114,6 +118,13 @@ fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkEvent> {
 
 fn sql_err(context: &'static str) -> impl Fn(rusqlite::Error) -> String {
     move |error| format!("{context}: {error}")
+}
+
+fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 impl StateStore {
@@ -342,14 +353,110 @@ impl StateStore {
         Ok(appended)
     }
 
-    /// Retention: delete events older than 30 days. `work_state` is kept.
+    /// Retention: delete high-signal events older than 30 days and noisy
+    /// tool/command/read events older than 7 days. `work_state` is kept.
     pub(crate) fn delete_expired_work_events(&self, now_ms: i64) -> Result<usize, String> {
         self.conn
             .execute(
-                "DELETE FROM work_events WHERE ts < ?1",
-                [now_ms - WORK_RETENTION_MS],
+                "DELETE FROM work_events
+                 WHERE ts < ?1
+                    OR (
+                        ts < ?2
+                        AND (
+                            kind IN ('tool_call', 'command', 'read', 'tool')
+                            OR kind LIKE 'call:%'
+                        )
+                    )",
+                params![
+                    now_ms - WORK_RETENTION_MS,
+                    now_ms - WORK_NOISY_EVENT_RETENTION_MS
+                ],
             )
             .map_err(sql_err("cannot delete expired work events"))
+    }
+
+    pub(crate) fn last_expired_work_sweep_ms(&self) -> Result<Option<i64>, String> {
+        self.read_meta_i64(META_LAST_EXPIRED_WORK_SWEEP_MS)
+    }
+
+    pub(crate) fn record_expired_work_sweep_ms(&self, now_ms: i64) -> Result<(), String> {
+        self.write_meta_i64(META_LAST_EXPIRED_WORK_SWEEP_MS, now_ms)
+    }
+
+    /// Daily SQLite space & memory maintenance:
+    /// - one-time `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` on legacy `auto_vacuum = 0` DBs
+    /// - `PRAGMA incremental_vacuum(512);`
+    /// - `PRAGMA wal_checkpoint(TRUNCATE);`
+    /// - `PRAGMA shrink_memory;`
+    pub(crate) fn run_storage_maintenance(&self, now_ms: i64) -> Result<bool, String> {
+        if let Some(last_ms) = self.read_meta_i64(META_LAST_STORAGE_MAINTENANCE_MS)?
+            && now_ms.saturating_sub(last_ms) < STORAGE_MAINTENANCE_INTERVAL_MS
+        {
+            return Ok(false);
+        }
+        let is_on_disk = self
+            .conn
+            .query_row(
+                "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err("cannot inspect database_list"))?
+            .is_some_and(|path| !path.is_empty());
+        if is_on_disk {
+            let auto_vacuum: i64 = self
+                .conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .map_err(sql_err("cannot read auto_vacuum"))?;
+            let vacuum_res = if auto_vacuum == 0 {
+                self.conn
+                    .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+            } else if auto_vacuum == 2 {
+                self.conn.execute_batch("PRAGMA incremental_vacuum(512);")
+            } else {
+                Ok(())
+            };
+            if let Err(error) = vacuum_res {
+                if is_sqlite_busy_or_locked(&error) {
+                    return Ok(false);
+                }
+                return Err(sql_err("cannot reclaim sqlite freelist")(error));
+            }
+            if let Err(error) = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                if is_sqlite_busy_or_locked(&error) {
+                    return Ok(false);
+                }
+                return Err(sql_err("cannot checkpoint WAL")(error));
+            }
+        }
+        self.conn
+            .execute_batch("PRAGMA shrink_memory;")
+            .map_err(sql_err("cannot shrink sqlite memory"))?;
+        self.write_meta_i64(META_LAST_STORAGE_MAINTENANCE_MS, now_ms)?;
+        Ok(true)
+    }
+
+    fn read_meta_i64(&self, key: &str) -> Result<Option<i64>, String> {
+        let raw = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(sql_err("cannot read meta timestamp"))?;
+        Ok(raw.and_then(|value| value.parse::<i64>().ok()))
+    }
+
+    fn write_meta_i64(&self, key: &str, value: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value.to_string()],
+            )
+            .map_err(sql_err("cannot write meta timestamp"))?;
+        Ok(())
     }
 }
 
@@ -444,5 +551,89 @@ mod tests {
             store.latest_work_events("proj", "/w1", 10).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn tiered_retention_and_sqlite_hygiene_pragmas_work() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("herdr-work-journal-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let store = StateStore::open(&db_path).unwrap();
+
+        let auto_vacuum: i64 = store
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2);
+        let cache_size: i64 = store
+            .conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -2000);
+        let wal_auto: i64 = store
+            .conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wal_auto, 250);
+
+        let now = WORK_RETENTION_MS + 10_000;
+        let eight_days_ago = now - (8 * 24 * 60 * 60 * 1000);
+        let thirty_one_days_ago = now - (31 * 24 * 60 * 60 * 1000);
+
+        let mut noisy_8d = event("/w1", "cmd", None, eight_days_ago);
+        noisy_8d.kind = "command".to_owned();
+        store.append_work_event(&noisy_8d).unwrap();
+
+        let mut prompt_8d = event("/w1", "ask", None, eight_days_ago);
+        prompt_8d.kind = "user_prompt".to_owned();
+        store.append_work_event(&prompt_8d).unwrap();
+
+        let mut prompt_31d = event("/w1", "ancient", None, thirty_one_days_ago);
+        prompt_31d.kind = "user_prompt".to_owned();
+        store.append_work_event(&prompt_31d).unwrap();
+
+        // 8-day command + 31-day user_prompt deleted; 8-day user_prompt retained.
+        assert_eq!(store.delete_expired_work_events(now).unwrap(), 2);
+        let remaining = store.latest_work_events("proj", "/w1", 10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].summary, "ask");
+
+        // Maintenance runs once and throttles within 24h.
+        assert!(store.run_storage_maintenance(now).unwrap());
+        assert!(!store.run_storage_maintenance(now + 60_000).unwrap());
+        assert!(
+            store
+                .run_storage_maintenance(now + STORAGE_MAINTENANCE_INTERVAL_MS + 1)
+                .unwrap()
+        );
+
+        // Legacy auto_vacuum = 0 on-disk DB migrates to INCREMENTAL (2) on maintenance.
+        let legacy_path = dir.join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+            conn.execute_batch("PRAGMA auto_vacuum = 0; CREATE TABLE t (x INT);")
+                .unwrap();
+        }
+        let legacy_store = StateStore::open(&legacy_path).unwrap();
+        let before: i64 = legacy_store
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 0);
+        assert!(legacy_store.run_storage_maintenance(now).unwrap());
+        let after: i64 = legacy_store
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, 2);
+
+        drop(legacy_store);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

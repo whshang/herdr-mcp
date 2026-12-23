@@ -329,6 +329,22 @@ fn ingest_from_dirs_with_refs(
         }
     }
 
+    // Collapse consecutive identical events (same scope, provider, kind, summary)
+    // before writing so repetitive tool/command chatter does not bloat state.db.
+    let mut deduped_events: Vec<NewWorkEvent> = Vec::with_capacity(pending_events.len());
+    for event in pending_events {
+        let same_as_prev = deduped_events.last().is_some_and(|prev| {
+            prev.project_ref == event.project_ref
+                && prev.worktree == event.worktree
+                && prev.provider == event.provider
+                && prev.kind == event.kind
+                && prev.summary == event.summary
+        });
+        if !same_as_prev {
+            deduped_events.push(event);
+        }
+    }
+
     // Advance every dirty scope's cursors in the same SQLite transaction as the
     // event inserts so a crash cannot leave the cursor ahead of committed rows.
     let cursor_updates: Vec<(String, String, String, i64)> = dirty
@@ -343,7 +359,7 @@ fn ingest_from_dirs_with_refs(
             ))
         })
         .collect();
-    store.commit_work_tail_batch(&pending_events, &cursor_updates)
+    store.commit_work_tail_batch(&deduped_events, &cursor_updates)
 }
 
 fn scopes(roots: &[PathBuf], project_refs: &BTreeMap<PathBuf, String>) -> Vec<Scope> {
@@ -1377,6 +1393,9 @@ fn tool_event(value: &Value, account: &Option<String>, ts: Option<i64>) -> Optio
         .get("input")
         .or_else(|| value.get("arguments"))
         .or_else(|| value.get("args"));
+    if crate::work_capture::is_routine_readonly_tool_call(name, arguments.unwrap_or(&Value::Null)) {
+        return None;
+    }
     let short_arg = arguments
         .map(short_argument)
         .filter(|text| !text.is_empty());
@@ -2026,19 +2045,22 @@ mod tests {
                 &fixture.dirs
             )
             .unwrap(),
-            10
+            8
         );
         let rows = store.latest_work_events(&cwd, &cwd, 30).unwrap();
-        assert_eq!(rows.len(), 10);
+        assert_eq!(rows.len(), 8);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.summary.contains("Read:") || row.summary.contains("read:"))
+        );
         assert!(rows.iter().any(|row| row.provider == "codex"));
         assert!(
             rows.iter()
                 .any(|row| row.kind == "tool_call" && row.summary.contains("cargo test"))
         );
         assert!(rows.iter().any(|row| row.provider == "claude-code"));
-        assert!(rows.iter().any(|row| row.provider == "pi"
-            && row.kind == "tool_call"
-            && row.summary.contains("read: src/lib.rs")));
+        assert!(rows.iter().any(|row| row.provider == "pi"));
         assert!(
             rows.iter()
                 .any(|row| row.provider == "pi" && row.kind == "error")
@@ -2849,6 +2871,34 @@ mod tests {
                 .len(),
             expected_child_events * 2 + expected_denied
         );
+    }
+
+    #[test]
+    fn filters_routine_readonly_tools_and_collapses_consecutive_duplicates() {
+        let fixture = Fixture::new();
+        let cwd = fixture.project.to_string_lossy();
+        fixture.write(
+            "codex/sessions/2026/filter.jsonl",
+            &[
+                serde_json::json!({"type":"session_meta","payload":{"cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"bash","arguments":"{\"command\":\"hc wait t1\"}"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"bash","arguments":"{\"command\":\"cargo test\"}"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"bash","arguments":"{\"command\":\"cargo test\"}"}}),
+            ],
+        );
+        let store = StateStore::open(":memory:").unwrap();
+        let count = ingest_from_dirs(
+            &store,
+            std::slice::from_ref(&fixture.project),
+            10,
+            &fixture.dirs,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        let rows = store.latest_work_events(&cwd, &cwd, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].summary.contains("cargo test"));
     }
 }
 
