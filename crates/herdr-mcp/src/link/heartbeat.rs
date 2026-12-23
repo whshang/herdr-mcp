@@ -96,10 +96,11 @@ mod tests {
     /// at most `heartbeat_ms`. 30s/90s keeps every gap inside the budget, while
     /// the former 300s heartbeat let the base age past it and forced a recycle.
     #[test]
-    fn thirty_second_heartbeat_stays_inside_silence_but_three_hundred_did_not() {
+    fn shipped_heartbeat_stays_inside_silence_budget_while_oversized_interval_expires() {
         let silence = super::super::transport::LINK_DEFAULT_MAX_SILENCE_MS;
         let shipped = super::super::transport::LINK_DEFAULT_HEARTBEAT_MS;
-        assert_eq!(shipped, 30_000);
+        assert_eq!(shipped, 180_000);
+        assert_eq!(silence, 540_000);
 
         // Connected at t=0, then one Edge status reply per heartbeat: the base
         // never ages more than one heartbeat interval, so it never expires.
@@ -108,16 +109,15 @@ mod tests {
             let now = last_seen + shipped;
             assert!(
                 !silence_expired(now, Some(last_seen), Some(0), silence),
-                "30s heartbeat must never expire at tick {tick} (gap {shipped}ms < {silence}ms)"
+                "180s heartbeat must never expire at tick {tick} (gap {shipped}ms < {silence}ms)"
             );
         }
 
-        // Regression guard for the 300s configuration: three silence windows
-        // pass before the first reply lands, so the watchdog recycles.
-        let previous = 300_000_i64;
+        // Regression guard for an oversized silence gap (> 540s): watchdog recycles.
+        let oversized = 600_000_i64;
         assert!(
-            silence_expired(previous, Some(0), Some(0), silence),
-            "300s heartbeat lets last_edge_seen age to {previous}ms > {silence}ms and recycles"
+            silence_expired(oversized, Some(0), Some(0), silence),
+            "600s silence gap > {silence}ms must trip watchdog recycle"
         );
     }
 
