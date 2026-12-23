@@ -58,6 +58,7 @@ mod local_diagnostics;
 mod local_signing_identity;
 mod local_skills;
 mod locale;
+mod log_rotate;
 mod macos_credential_helper;
 mod macos_keychain;
 mod macos_permissions;
