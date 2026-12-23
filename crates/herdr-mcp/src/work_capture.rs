@@ -60,9 +60,7 @@ pub(crate) fn strip_handoff_context(text: &str) -> Option<String> {
 /// `workspace_argument`; `may_record_matches_event_builder` proves the
 /// equivalence for both the positive and the negative case.
 pub(crate) fn may_record_tool_call(tool_name: &str, arguments: &Value) -> bool {
-    if tool_name == "herdr_call"
-        && arguments.get("method").and_then(Value::as_str) == Some("work.pickup")
-    {
+    if is_routine_readonly_tool_call(tool_name, arguments) {
         return false;
     }
     let Some(object) = arguments.as_object() else {
@@ -92,9 +90,7 @@ pub(crate) fn event_for_tool_call(
     arguments: &Value,
     snapshot: &Value,
 ) -> Option<NewWorkEvent> {
-    if tool_name == "herdr_call"
-        && arguments.get("method").and_then(Value::as_str) == Some("work.pickup")
-    {
+    if is_routine_readonly_tool_call(tool_name, arguments) {
         return None;
     }
 
@@ -139,6 +135,116 @@ pub(crate) fn event_for_tool_call(
         source_ref: redact(&format!("mcp:{tool_name}")),
         dedupe_key: None,
     })
+}
+
+pub(crate) fn is_routine_readonly_tool_call(tool_name: &str, arguments: &Value) -> bool {
+    let normalized = tool_name.trim().to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "herdr_fs_read"
+            | "herdr_fs_grep"
+            | "herdr_fs_list"
+            | "herdr_fs_image"
+            | "herdr_exec_read"
+            | "herdr_inspect"
+            | "herdr_methods"
+            | "herdr_since"
+            | "herdr_skill"
+            | "fs_read"
+            | "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "grep"
+            | "grep_search"
+            | "glob"
+            | "list"
+            | "list_dir"
+            | "find"
+            | "find_by_name"
+            | "ls"
+    ) {
+        return true;
+    }
+    if normalized == "herdr_call"
+        && matches!(
+            arguments.get("method").and_then(Value::as_str),
+            Some(
+                "work.pickup"
+                    | "work.status"
+                    | "work.list"
+                    | "pane.read"
+                    | "pane.list"
+                    | "session.list"
+                    | "workspace.list"
+                    | "continuity.get"
+                    | "continuity.list"
+            )
+        )
+    {
+        return true;
+    }
+    if matches!(
+        normalized.as_str(),
+        "exec" | "herdr_exec" | "herdr_exec_start" | "bash" | "execute" | "run_command" | "shell"
+    ) && let Some(command) = command_text_from_arguments(arguments)
+    {
+        return is_readonly_polling_command(&command);
+    }
+    false
+}
+
+fn command_text_from_arguments(arguments: &Value) -> Option<String> {
+    if let Some(raw) = arguments.as_str() {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            return command_text_from_arguments(&parsed);
+        }
+        return None;
+    }
+    for key in ["command", "cmd", "command_line", "CommandLine"] {
+        if let Some(text) = arguments.get(key).and_then(Value::as_str) {
+            return Some(text.to_owned());
+        }
+    }
+    if let Some(args) = arguments.get("args").and_then(Value::as_array) {
+        let joined = args
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+fn is_readonly_polling_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains(['&', ';', '|', '>', '<']) {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(bin) = parts.next() else {
+        return false;
+    };
+    let bin_name = Path::new(bin)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(bin);
+    match bin_name {
+        "hc" => matches!(parts.next(), Some("wait" | "read" | "list" | "status")),
+        "herdr" => matches!(
+            (parts.next(), parts.next()),
+            (Some("pane"), Some("read" | "list"))
+        ),
+        "sleep" => true,
+        _ => false,
+    }
 }
 
 pub(crate) fn classify(tool_name: &str, arguments: &Value) -> String {
@@ -1148,6 +1254,50 @@ mod tests {
         assert!(event.summary.chars().count() <= WORK_SUMMARY_MAX_CHARS);
         let redacted = redact(&"b".repeat(140_000));
         assert!(redacted.chars().count() <= REDACT_INPUT_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn routine_readonly_tools_and_polling_commands_are_filtered_at_ingestion() {
+        let snapshot = test_snapshot();
+        for (tool, args) in [
+            ("herdr_fs_read", json!({"path": TEST_REPO_MAIN})),
+            (
+                "herdr_fs_grep",
+                json!({"path": TEST_REPO, "pattern": "foo"}),
+            ),
+            ("herdr_fs_list", json!({"path": TEST_REPO})),
+            (
+                "herdr_exec_read",
+                json!({"workspace": "w1", "session_id": "s1"}),
+            ),
+            ("herdr_inspect", json!({"workspace": "w1"})),
+            (
+                "herdr_exec",
+                json!({"project_root": TEST_REPO, "command": "hc wait t1"}),
+            ),
+            (
+                "herdr_exec",
+                json!({"project_root": TEST_REPO, "command": "hc read t1"}),
+            ),
+            (
+                "herdr_exec",
+                json!({"project_root": TEST_REPO, "command": "sleep 5"}),
+            ),
+        ] {
+            assert!(
+                !may_record_tool_call(tool, &args),
+                "expected {tool} {args} to be filtered in may_record_tool_call"
+            );
+            assert!(
+                event_for_tool_call(tool, &args, &snapshot).is_none(),
+                "expected {tool} {args} to be filtered in event_for_tool_call"
+            );
+        }
+
+        // Compound command with real work must NOT be dropped.
+        let compound = json!({"project_root": TEST_REPO, "command": "hc wait t1 && cargo test"});
+        assert!(may_record_tool_call("herdr_exec", &compound));
+        assert!(event_for_tool_call("herdr_exec", &compound, &snapshot).is_some());
     }
 }
 
