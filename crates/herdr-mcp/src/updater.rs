@@ -1274,6 +1274,7 @@ fn apply(
 
 fn auto() -> Result<ExitCode, String> {
     let paths = RuntimePaths::discover()?;
+    let _ = sweep_terminal_update_job_dirs(&paths, now_ms_i64());
     if let AutoUpdatePolicy::Skip(reason) = auto_update_policy(
         paths.instance.is_named(),
         true,
@@ -5896,6 +5897,85 @@ fn valid_job_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+const UPDATE_JOB_ORPHAN_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn is_terminal_update_job_state(state: &str) -> bool {
+    matches!(state, "succeeded" | "failed" | "canceled")
+}
+
+/// Best-effort cleanup of terminal (`succeeded`/`failed`/`canceled`) or
+/// orphaned `update/jobs/upd-*` directories older than 24 hours.
+pub(crate) fn sweep_terminal_update_job_dirs(paths: &RuntimePaths, now_ms: i64) -> usize {
+    let jobs_dir = paths.config_dir.join("update").join("jobs");
+    sweep_terminal_update_job_dirs_with(&jobs_dir, UPDATE_JOB_ORPHAN_MAX_AGE_MS, now_ms, |job_id| {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            UpdateStore::read_existing_job(paths, job_id)
+                .ok()
+                .flatten()
+                .map(|job| (job.state, job.updated_at))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = job_id;
+            None
+        }
+    })
+}
+
+pub(crate) fn sweep_terminal_update_job_dirs_with<F>(
+    jobs_dir: &Path,
+    max_age_ms: i64,
+    now_ms: i64,
+    mut lookup_job: F,
+) -> usize
+where
+    F: FnMut(&str) -> Option<(String, i64)>,
+{
+    let Ok(meta) = fs::symlink_metadata(jobs_dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(jobs_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            continue;
+        }
+        let Some(job_id) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !job_id.starts_with("upd-") {
+            continue;
+        }
+        let mtime_ms = entry_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        let should_delete = match lookup_job(job_id) {
+            Some((state, updated_at_ms)) => {
+                is_terminal_update_job_state(&state)
+                    && now_ms.saturating_sub(updated_at_ms.max(mtime_ms)) >= max_age_ms
+            }
+            None => now_ms.saturating_sub(mtime_ms) >= max_age_ms,
+        };
+        if should_delete && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -10915,5 +10995,54 @@ mod tests {
         assert!(!crate::service_lifecycle::gui_worker_has_exited(
             "test-only"
         ));
+    }
+
+    #[test]
+    fn sweep_terminal_update_job_dirs_removes_old_terminal_and_orphan_only() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-upd-job-sweep-{}-{nanos}",
+            std::process::id()
+        ));
+        let jobs_dir = dir.join("update").join("jobs");
+        for name in [
+            "upd-old-succeeded",
+            "upd-old-failed",
+            "upd-recent-canceled",
+            "upd-active-running",
+            "upd-orphan-old",
+            "not-a-job-dir",
+        ] {
+            fs::create_dir_all(jobs_dir.join(name)).unwrap();
+        }
+        let mtime_ms = fs::metadata(jobs_dir.join("upd-orphan-old"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let day_ms = 24 * 60 * 60 * 1000;
+        let now_ms = mtime_ms + day_ms + 1_000;
+
+        let removed =
+            sweep_terminal_update_job_dirs_with(&jobs_dir, day_ms, now_ms, |id| match id {
+                "upd-old-succeeded" => Some(("succeeded".to_owned(), mtime_ms)),
+                "upd-old-failed" => Some(("failed".to_owned(), mtime_ms)),
+                "upd-recent-canceled" => Some(("canceled".to_owned(), now_ms - 60_000)),
+                "upd-active-running" => Some(("applying".to_owned(), mtime_ms)),
+                _ => None,
+            });
+        assert_eq!(removed, 3);
+        assert!(!jobs_dir.join("upd-old-succeeded").exists());
+        assert!(!jobs_dir.join("upd-old-failed").exists());
+        assert!(!jobs_dir.join("upd-orphan-old").exists());
+        assert!(jobs_dir.join("upd-recent-canceled").exists());
+        assert!(jobs_dir.join("upd-active-running").exists());
+        assert!(jobs_dir.join("not-a-job-dir").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

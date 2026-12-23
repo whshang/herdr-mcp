@@ -922,6 +922,45 @@ where
     let (escalation_tx, mut escalation_rx) = watch::channel::<Option<HostEscalation>>(None);
 
     let (supervisor_stop_tx, supervisor_stop_rx) = watch::channel(false);
+    let hygiene_task = {
+        let hygiene_paths = paths.clone();
+        let mut hygiene_shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let startup_paths = hygiene_paths.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                crate::log_rotate::rotate_runtime_logs(&startup_paths);
+                let _ =
+                    crate::native_host_install::sweep_stale_native_backups(&startup_paths, now_ms);
+                let _ = crate::updater::sweep_terminal_update_job_dirs(&startup_paths, now_ms);
+            })
+            .await;
+
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = hygiene_shutdown_rx.changed() => {
+                        if changed.is_err() || *hygiene_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let tick_paths = hygiene_paths.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::log_rotate::rotate_runtime_logs(&tick_paths);
+                        })
+                        .await;
+                    }
+                }
+            }
+        })
+    };
     let supervisor_task = if prepared.runtime_backend.backend == RuntimeBackend::Tui {
         Some(tokio::spawn(supervise_supervisor_task(
             paths.clone(),
@@ -1074,6 +1113,7 @@ where
     watchdog.stop_and_join();
     let _ = shutdown_tx.send(true);
     shutdown_task.abort();
+    await_bounded_task("hygiene", hygiene_task, LINK_SHUTDOWN_DRAIN).await;
 
     #[cfg(target_os = "macos")]
     if let Some(task) = bridge_takeover_task {

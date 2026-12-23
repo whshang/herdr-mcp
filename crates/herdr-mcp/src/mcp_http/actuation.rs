@@ -74,9 +74,9 @@ fn sanitize_log_field(value: &str) -> String {
 }
 
 /// Emit a lifecycle event through the runtime's existing logging facility
-/// (stderr, captured into `server.log` by the managed service owner). There is
-/// no separate log file, rotation policy or tracing crate in this runtime, and
-/// #629 deliberately does not add one.
+/// (stderr, captured into `server.log` by the managed service owner and bounded
+/// by copy-truncate rotation in `log_rotate.rs`). There is no separate tracing
+/// crate in this runtime, and #629 deliberately does not add one.
 pub(super) fn emit_browser_endpoint_event(event: &str, fields: &[(&str, String)]) {
     let line = browser_endpoint_log_line(event, fields);
     #[cfg(test)]
