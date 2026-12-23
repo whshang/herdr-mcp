@@ -1274,7 +1274,12 @@ fn apply(
 
 fn auto() -> Result<ExitCode, String> {
     let paths = RuntimePaths::discover()?;
-    let _ = sweep_terminal_update_job_dirs(&paths, now_ms_i64());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    let _ = sweep_terminal_update_job_dirs(&paths, now_ms);
     if let AutoUpdatePolicy::Skip(reason) = auto_update_policy(
         paths.instance.is_named(),
         true,
@@ -5926,7 +5931,7 @@ pub(crate) fn sweep_terminal_update_job_dirs(paths: &RuntimePaths, now_ms: i64) 
 }
 
 pub(crate) fn sweep_terminal_update_job_dirs_with<F>(
-    jobs_dir: &Path,
+    jobs_dir: &std::path::Path,
     max_age_ms: i64,
     now_ms: i64,
     mut lookup_job: F,
@@ -5934,19 +5939,19 @@ pub(crate) fn sweep_terminal_update_job_dirs_with<F>(
 where
     F: FnMut(&str) -> Option<(String, i64)>,
 {
-    let Ok(meta) = fs::symlink_metadata(jobs_dir) else {
+    let Ok(meta) = std::fs::symlink_metadata(jobs_dir) else {
         return 0;
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return 0;
     }
-    let Ok(entries) = fs::read_dir(jobs_dir) else {
+    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
         return 0;
     };
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+        let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
         if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
@@ -5961,7 +5966,7 @@ where
         let mtime_ms = entry_meta
             .modified()
             .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
             .unwrap_or(0);
         let should_delete = match lookup_job(job_id) {
@@ -5971,7 +5976,7 @@ where
             }
             None => now_ms.saturating_sub(mtime_ms) >= max_age_ms,
         };
-        if should_delete && fs::remove_dir_all(&path).is_ok() {
+        if should_delete && std::fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
     }
@@ -10999,8 +11004,8 @@ mod tests {
 
     #[test]
     fn sweep_terminal_update_job_dirs_removes_old_terminal_and_orphan_only() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
@@ -11016,13 +11021,13 @@ mod tests {
             "upd-orphan-old",
             "not-a-job-dir",
         ] {
-            fs::create_dir_all(jobs_dir.join(name)).unwrap();
+            std::fs::create_dir_all(jobs_dir.join(name)).unwrap();
         }
-        let mtime_ms = fs::metadata(jobs_dir.join("upd-orphan-old"))
+        let mtime_ms = std::fs::metadata(jobs_dir.join("upd-orphan-old"))
             .unwrap()
             .modified()
             .unwrap()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
         let day_ms = 24 * 60 * 60 * 1000;
@@ -11043,6 +11048,6 @@ mod tests {
         assert!(jobs_dir.join("upd-recent-canceled").exists());
         assert!(jobs_dir.join("upd-active-running").exists());
         assert!(jobs_dir.join("not-a-job-dir").exists());
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
