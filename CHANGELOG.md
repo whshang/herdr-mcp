@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.7.2 — 2026-12-23
+
+> 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.2.md](docs/releases/v1.7.2.md)。本版本基于 `main`（`172dc4e6`），将 Cloudflare Durable Objects 请求量压降 ~85%（Edge 侧 `1A+1B+1C+1D` 与客户端 `2A+2B` 调优）、将生产 Edge 切换为 `DEVICE_AUTH_MODE="enforce"`、修复 Windows 运行时状态陈旧与 WebChat 作用域索引、加固扩展共享草稿清理（`0.1.271`），并完善跨版本升级指引与协作规则。
+
+- **Cloudflare Durable Objects 请求量压降（#1383 / #1382）：** Edge 侧限定 `projectExecutionFence` 仅在 `ws_link` 时投影、合并 `direct-tokens/sync` 与 `tailnet-binding` 为单次 DO RPC、将 liveness probe 周期由 `55s` 调整至 `300s` 并注册 WebSocket `"ping" -> "pong"` 自动响应、在 Worker 层直接签发 `chl_53` 无状态 HMAC challenge（幂等接口有界内存防重放，敏感接口保留 DO SQLite 墓碑）；Rust 客户端侧将 Tailnet 同步周期提升至 `180s`、未变更绑定刷新周期提升至 `240s`、应用层心跳/静默窗口调整至 `180s`/`540s`（保留 `30s` RFC Ping/Pong）。
+- **生产 Edge `DEVICE_AUTH_MODE="enforce"` 与客户端加固（#1377 / #1378 / #1376）：** 生产 Cloudflare Edge 切换为 `DEVICE_AUTH_MODE="enforce"`；修复 `runtime-status.json` 陈旧状态覆盖与 WebChat 回答作用域索引；加固扩展共享草稿清理并升级至 `0.1.271`。
+- **升级桥与文档/Skill 修复（#1379 / #1380 / #1381）：** 将 `v1.4.1` 跳板提示对齐保留的 `v1.6.0` 桥接版本，补齐各版本发行说明与三语 README 升级指引，并区分 Agent 窗格与裸 shell 的 `<hc from>` 发送规则。
+
 ## v1.7.1 — 2026-12-21
 
 > 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.1.md](docs/releases/v1.7.1.md)。本版本基于 `main`（`e074488f`），新增常驻守护进程跨设备 Tailnet 连接池与短 TTL 设备目录缓存并打通 `hm --on` 写直连（含回环鉴权、能力协商、有界请求体与写关联加固）、发布 Public MCP Contract Epoch 9，并同步三语文档与异常恢复流水线 v7 契约。
