@@ -31,10 +31,10 @@ pub const LINK_DEFAULT_TRANSPORT_PING_MS: i64 = 30_000;
 /// guarantees a silence-recycle every window. 30s matches the Node default
 /// and Edge's 30s status-reply cadence, yielding exactly one inbound liveness
 /// frame per heartbeat — well inside the 90s silence budget.
-pub const LINK_DEFAULT_HEARTBEAT_MS: i64 = 30_000;
+pub const LINK_DEFAULT_HEARTBEAT_MS: i64 = 180_000;
 pub const LINK_DEFAULT_HANDSHAKE_TIMEOUT_MS: i64 = 10_000;
 pub const LINK_DEFAULT_MAX_FRAME_BYTES: usize = 262_144;
-pub const LINK_DEFAULT_MAX_SILENCE_MS: i64 = 90_000;
+pub const LINK_DEFAULT_MAX_SILENCE_MS: i64 = 540_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SocketAttemptId(pub u64);
@@ -1044,8 +1044,8 @@ mod tests {
                 },
                 TransportAction::StartOnlineTimers {
                     transport_ping_ms: 30_000,
-                    heartbeat_ms: 30_000,
-                    silence_check_ms: 30_000.0,
+                    heartbeat_ms: 180_000,
+                    silence_check_ms: 180_000.0,
                 }
             ]
         ));
@@ -1380,8 +1380,8 @@ mod tests {
         let attempt = open_and_handshake(&mut core);
         core.frame_received(attempt, &success_ack(), 2_000, 0.5)
             .unwrap();
-        assert!(core.silence_tick(92_000).is_empty());
-        let recycle = core.silence_tick(92_001);
+        assert!(core.silence_tick(542_000).is_empty());
+        let recycle = core.silence_tick(542_001);
         assert_eq!(
             recycle,
             vec![
@@ -1391,7 +1391,7 @@ mod tests {
                 },
             ]
         );
-        assert!(core.silence_tick(200_000).is_empty());
+        assert!(core.silence_tick(600_000).is_empty());
     }
 
     #[test]

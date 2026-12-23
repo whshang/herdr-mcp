@@ -34,7 +34,8 @@ pub const EDGE_TAILNET_BINDING_PATH: &str = "/devices/tailnet-binding";
 #[cfg_attr(not(test), allow(dead_code))]
 pub const WORKSTATION_HEADER: &str = crate::device_auth::WORKSTATION_HEADER;
 
-pub const TAILNET_SYNC_BASE_INTERVAL_MS: u64 = 60_000;
+pub const TAILNET_SYNC_BASE_INTERVAL_MS: u64 = 180_000;
+pub const TAILNET_BINDING_REFRESH_INTERVAL_MS: u64 = 240_000;
 pub const TAILNET_SYNC_JITTER_MS: u64 = 5_000;
 pub const TAILNET_STATE_POLL_INTERVAL_MS: u64 = 5_000;
 pub const TAILNET_ON_DEMAND_REFRESH_MIN_INTERVAL_MS: u64 = 5_000;
@@ -46,7 +47,7 @@ pub const TAILNET_BINDING_TTL_SECONDS: u64 = 600;
 const MAX_SYNC_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Compute the next revocation sync interval in milliseconds:
-/// `60_000 ± 5_000 ms` (`[55_000, 65_000]`) from a `[0.0, 1.0]` sample.
+/// `180_000 ± 5_000 ms` (`[175_000, 185_000]`) from a `[0.0, 1.0]` sample.
 pub fn compute_next_sync_interval_ms(rng_sample: f64) -> u64 {
     let clamped = if rng_sample.is_finite() {
         rng_sample.clamp(0.0, 1.0)
@@ -762,7 +763,6 @@ impl TailnetSyncWorker {
                 &runtime_state,
                 fallback_generation.as_deref(),
                 snapshot_reported_revoked,
-                periodic_due,
                 now_mono,
             )
             .await;
@@ -794,7 +794,6 @@ impl TailnetSyncWorker {
         runtime_state: &RuntimeTailnetStateView,
         fallback_generation: Option<&str>,
         device_revoked: bool,
-        periodic_due: bool,
         now_mono: u64,
     ) -> BindingAction {
         if device_revoked || runtime_state.tailnet.state != "listening" {
@@ -858,9 +857,8 @@ impl TailnetSyncWorker {
                 None => true,
                 Some(prev) => {
                     !prev.same_target(&candidate)
-                        || periodic_due
                         || now_mono.saturating_sub(prev.published_at_mono_ms)
-                            >= TAILNET_SYNC_BASE_INTERVAL_MS
+                            >= TAILNET_BINDING_REFRESH_INTERVAL_MS
                 }
             }
         };
@@ -1458,9 +1456,9 @@ mod tests {
     ///   Link delivers a fresh `ds1` envelope and tailnet admission recovers.
     #[tokio::test]
     async fn acceptance_1_and_2_wss_down_60s_sync_binding_and_5min_link_stop_recovery() {
-        assert_eq!(compute_next_sync_interval_ms(0.0), 55_000);
-        assert_eq!(compute_next_sync_interval_ms(0.5), 60_000);
-        assert_eq!(compute_next_sync_interval_ms(1.0), 65_000);
+        assert_eq!(compute_next_sync_interval_ms(0.0), 175_000);
+        assert_eq!(compute_next_sync_interval_ms(0.5), 180_000);
+        assert_eq!(compute_next_sync_interval_ms(1.0), 185_000);
 
         let root = unique_test_dir("acc12");
         let base_wall = 1_796_352_000_000_u64;
@@ -1549,16 +1547,20 @@ mod tests {
             assert_eq!(bindings[0]["ttl_seconds"], 600);
         }
 
-        // Acceptance ①: advance virtual clock across two 60s periods while WSS stays DOWN.
-        for expected_sync in 2..=3 {
-            vclock.advance_after_parked_ms(60_000).await;
-            sync_rx.wait_for(|&n| n >= expected_sync).await.unwrap();
-            binding_rx.wait_for(|&n| n >= expected_sync).await.unwrap();
-        }
+        // Acceptance ①: advance virtual clock across two 180s periods while WSS stays DOWN.
+        // Unchanged binding skips the 180s tick and refreshes once 240s elapses (at 360s).
+        vclock.advance_after_parked_ms(180_000).await;
+        sync_rx.wait_for(|&n| n >= 2).await.unwrap();
+        vclock.wait_until_parked().await;
+        assert_eq!(*binding_rx.borrow(), 1);
+
+        vclock.advance_after_parked_ms(180_000).await;
+        sync_rx.wait_for(|&n| n >= 3).await.unwrap();
+        binding_rx.wait_for(|&n| n >= 2).await.unwrap();
         vclock.wait_until_parked().await;
         {
             let times = edge_state.sync_times_mono.lock().unwrap();
-            assert_eq!(*times, vec![0, 60_000, 120_000]);
+            assert_eq!(*times, vec![0, 180_000, 360_000]);
         }
         assert_eq!(runtime.admission.summary().revocation_seq, Some(3));
 
