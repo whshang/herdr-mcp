@@ -1523,6 +1523,7 @@ pub(crate) fn compact_tick(
 ) -> Result<usize, String> {
     let mut first_error = ingest(store).err();
     let scopes = store.work_scopes_with_new_events()?;
+    let had_scopes = !scopes.is_empty();
     let mut compacted = 0;
     // Merged-ref evidence is per worktree per tick, shared by compaction and
     // the task auto-close pass below.
@@ -1551,11 +1552,54 @@ pub(crate) fn compact_tick(
         first_error.get_or_insert(error);
     }
 
-    if let Err(error) = store.delete_expired_work_events(now_ms) {
-        first_error.get_or_insert(error);
+    // Avoid scanning `work_events` with a DELETE on every idle 60s tick; run
+    // expired-event cleanup when events were compacted or at most once per hour.
+    let should_sweep_expired = if had_scopes || compacted > 0 {
+        true
+    } else {
+        match store.last_expired_work_sweep_ms() {
+            Ok(Some(last_ms)) => now_ms.saturating_sub(last_ms) >= 60 * 60 * 1000,
+            Ok(None) => true,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                true
+            }
+        }
+    };
+    if should_sweep_expired {
+        if let Err(error) = store.delete_expired_work_events(now_ms) {
+            first_error.get_or_insert(error);
+        } else if let Err(error) = store.record_expired_work_sweep_ms(now_ms) {
+            first_error.get_or_insert(error);
+        }
+    }
+    let maintenance_ran = match store.run_storage_maintenance(now_ms) {
+        Ok(ran) => ran,
+        Err(error) => {
+            first_error.get_or_insert(error);
+            false
+        }
+    };
+    if compacted > 0 || maintenance_ran {
+        release_allocator_pressure();
     }
     first_error.map_or(Ok(compacted), Err)
 }
+
+#[cfg(target_os = "macos")]
+fn release_allocator_pressure() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize)
+        -> std::ffi::c_int;
+    }
+    // SAFETY: passing NULL relieves pressure across all default macOS malloc zones.
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_allocator_pressure() {}
 
 fn compact_scope(
     store: &StateStore,

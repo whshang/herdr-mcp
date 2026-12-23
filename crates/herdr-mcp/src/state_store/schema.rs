@@ -763,6 +763,8 @@ pub(super) fn open_connection_until(
     };
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| format!("cannot enable foreign_keys: {error}"))?;
+    conn.pragma_update(None, "cache_size", -2000_i64)
+        .map_err(|error| format!("cannot set cache_size: {error}"))?;
     let busy_timeout = std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
     conn.busy_timeout(busy_timeout)
         .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
@@ -775,6 +777,25 @@ pub(super) fn open_connection_until(
         // pragma within the first-open budget; once any peer has committed
         // the transition the pragma is a no-op and converges immediately.
         retry_first_open_step(&mut conn, deadline, busy_timeout, |conn| {
+            let auto_vacuum: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .map_err(|error| FirstOpenFailure::from_sqlite("cannot read auto_vacuum", error))?;
+            if auto_vacuum == 0 {
+                let table_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+                    .map_err(|error| {
+                        FirstOpenFailure::from_sqlite("cannot inspect sqlite_master", error)
+                    })?;
+                if table_count == 0 {
+                    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                        .map_err(|error| {
+                            FirstOpenFailure::from_sqlite(
+                                "cannot enable incremental auto_vacuum",
+                                error,
+                            )
+                        })?;
+                }
+            }
             conn.pragma_update(None, "journal_mode", "WAL")
                 .map_err(|error| FirstOpenFailure::from_sqlite("cannot enable WAL", error))
         })?;
@@ -782,6 +803,8 @@ pub(super) fn open_connection_until(
         // statements after the open keep the normal busy timeout.
         conn.busy_timeout(busy_timeout)
             .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
+        conn.pragma_update(None, "wal_autocheckpoint", 250_i64)
+            .map_err(|error| format!("cannot set wal_autocheckpoint: {error}"))?;
     }
     Ok(conn)
 }
