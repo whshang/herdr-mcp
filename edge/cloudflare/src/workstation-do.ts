@@ -401,6 +401,12 @@ export class WorkstationDO {
     this.env = env;
     this.limits = makeLimits(env);
     this.registry = new PendingRequestRegistry({ limits: this.limits });
+    if (
+      typeof state.setWebSocketAutoResponse === "function"
+      && typeof WebSocketRequestResponsePair === "function"
+    ) {
+      state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    }
   }
 
   // ------------------------------------------------------------------ init

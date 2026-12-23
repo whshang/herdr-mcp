@@ -228,7 +228,7 @@ export async function authenticateDeviceCredential(
   registry: FetchStub,
   workstationId: string,
   credential: string,
-  options?: { ownerWorkstationId?: string },
+  options?: { ownerWorkstationId?: string; projectExecutionFence?: boolean },
 ): Promise<DeviceCredentialAuthResult> {
   try {
     const verifier = await sha256Hex(credential);
@@ -239,6 +239,7 @@ export async function authenticateDeviceCredential(
         workstation_id: workstationId,
         credential_verifier_sha256: verifier,
         ...(options?.ownerWorkstationId ? { owner_workstation_id: options.ownerWorkstationId } : {}),
+        ...(options?.projectExecutionFence ? { project_execution_fence: true } : {}),
       }),
     }));
     const body: unknown = await response.json();
@@ -720,6 +721,226 @@ export async function syncDeviceDirectTokens(
         revoked_token_digests: body.snapshot.revoked_token_digests as string[],
         revoked_caller_device_ids: body.snapshot.revoked_caller_device_ids as string[],
       },
+    };
+  } catch {
+    return { ok: false, code: "device_registry_unavailable", status: 503 };
+  }
+}
+
+export type PreparedDeviceAuth =
+  | {
+      ok: true;
+      mode: "off" | "accept" | "enforce";
+      presentation: DeviceAuthPresentation;
+      payload: Record<string, unknown>;
+    }
+  | {
+      ok: false;
+      code: DeviceCredentialAuthCode | "challenge_origin_mismatch" | "payload_too_large" | "bad_request";
+      status: number;
+      presentation: DeviceAuthPresentation | null;
+      mode: "off" | "accept" | "enforce" | "invalid";
+    };
+
+export async function prepareDeviceAuthPayload(
+  request: Request,
+  env: Pick<Env, "DEVICE_AUTH_MODE">,
+  options: {
+    workstationId: string;
+    expectedPurpose?: "authenticate" | "ws_link";
+    allowInactive?: boolean;
+    ownerWorkstationId?: string;
+    precomputedBodySha256?: string;
+    projectExecutionFence?: boolean;
+  },
+): Promise<PreparedDeviceAuth> {
+  const modeRes = resolveDeviceAuthMode(env);
+  if (!modeRes.ok) {
+    return { ok: false, code: "invalid_device_auth_mode", status: 503, presentation: null, mode: "invalid" };
+  }
+  const mode = modeRes.mode;
+  const presentation = extractDeviceAuthPresentation(request);
+  if (!presentation.ok) {
+    return { ok: false, code: "link_auth_failed", status: 401, presentation, mode };
+  }
+
+  if (presentation.kind === "ed25519") {
+    if (mode === "off") {
+      return { ok: false, code: "ed25519_auth_disabled", status: 401, presentation, mode };
+    }
+    const url = new URL(request.url);
+    const requestHost = url.hostname.toLowerCase();
+    if (!isAllowedRequestOrigin(request.headers.get("origin"), url, new Set([requestHost]))) {
+      return { ok: false, code: "challenge_origin_mismatch", status: 403, presentation, mode };
+    }
+    let bodySha256 = options.precomputedBodySha256;
+    if (bodySha256 === undefined) {
+      const hashed = await computeEd25519RequestBodySha256(request);
+      if (!hashed.ok) {
+        return { ok: false, code: hashed.code, status: hashed.status, presentation, mode };
+      }
+      bodySha256 = hashed.bodySha256;
+    }
+    return {
+      ok: true,
+      mode,
+      presentation,
+      payload: {
+        auth_scheme: "ed25519-v1",
+        workstation_id: options.workstationId,
+        challenge_id: presentation.challengeId,
+        signature_b64u: presentation.signatureB64u,
+        request_host: requestHost,
+        request_method: request.method,
+        request_path: `${url.pathname}${url.search}`,
+        expected_purpose: options.expectedPurpose ?? "authenticate",
+        body_sha256: bodySha256,
+        ...(options.allowInactive ? { allow_inactive: true } : {}),
+        ...(options.ownerWorkstationId ? { owner_workstation_id: options.ownerWorkstationId } : {}),
+      },
+    };
+  }
+
+  if (mode === "enforce") {
+    return { ok: false, code: "bearer_auth_disabled", status: 401, presentation, mode };
+  }
+  const verifier = await sha256Hex(presentation.credential);
+  return {
+    ok: true,
+    mode,
+    presentation,
+    payload: {
+      workstation_id: options.workstationId,
+      credential_verifier_sha256: verifier,
+      ...(options.allowInactive ? { allow_inactive: true } : {}),
+      ...(options.ownerWorkstationId ? { owner_workstation_id: options.ownerWorkstationId } : {}),
+      ...(options.projectExecutionFence ? { project_execution_fence: true } : {}),
+    },
+  };
+}
+
+export async function syncDeviceDirectTokensAuthenticated(
+  registry: FetchStub,
+  input: {
+    auth: Record<string, unknown>;
+    requestedTargetDeviceId?: string | null;
+  },
+): Promise<SyncDirectTokensResult> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/direct-tokens/sync-authenticated", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        auth: input.auth,
+        ...(input.requestedTargetDeviceId !== undefined && input.requestedTargetDeviceId !== null
+          ? { requested_target_device_id: input.requestedTargetDeviceId }
+          : {}),
+      }),
+    }));
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      const rawCode = isRecord(body) && typeof body.code === "string" ? body.code : "direct_token_sync_failed";
+      const authFailed = isRecord(body) && body.auth_failed === true;
+      if (authFailed) {
+        const mapped = mapRegistryAuthCode(rawCode);
+        const status = response.status === 503 || response.status === 413 || response.status === 400 || response.status === 403
+          ? response.status
+          : 401;
+        return {
+          ok: false,
+          code: status === 401 ? "link_auth_failed" : mapped,
+          status,
+        };
+      }
+      return {
+        ok: false,
+        code: rawCode,
+        status: response.status,
+      };
+    }
+    if (
+      !isRecord(body)
+      || body.ok !== true
+      || !isRecord(body.snapshot)
+      || typeof body.snapshot.target_device_id !== "string"
+      || typeof body.snapshot.target_device_active !== "boolean"
+      || typeof body.snapshot.revocation_seq !== "number"
+      || typeof body.snapshot.issued_at_ms !== "number"
+      || typeof body.snapshot.valid_until_ms !== "number"
+      || typeof body.snapshot.deny_all !== "boolean"
+      || !Array.isArray(body.snapshot.revoked_token_digests)
+      || !Array.isArray(body.snapshot.revoked_caller_device_ids)
+    ) {
+      return { ok: false, code: "invalid_registry_response", status: 503 };
+    }
+    return {
+      ok: true,
+      snapshot: {
+        target_device_id: body.snapshot.target_device_id,
+        target_device_active: body.snapshot.target_device_active,
+        revocation_seq: body.snapshot.revocation_seq,
+        issued_at_ms: body.snapshot.issued_at_ms,
+        valid_until_ms: body.snapshot.valid_until_ms,
+        deny_all: body.snapshot.deny_all,
+        revoked_token_digests: body.snapshot.revoked_token_digests as string[],
+        revoked_caller_device_ids: body.snapshot.revoked_caller_device_ids as string[],
+      },
+    };
+  } catch {
+    return { ok: false, code: "device_registry_unavailable", status: 503 };
+  }
+}
+
+export async function upsertDeviceTailnetBindingAuthenticated(
+  registry: FetchStub,
+  input: {
+    auth: Record<string, unknown>;
+    bodyError?: { code: string; status: number } | null;
+    binding?: Record<string, unknown>;
+  },
+): Promise<UpsertTailnetBindingResult> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/tailnet-binding-authenticated", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        auth: input.auth,
+        ...(input.bodyError ? { body_error: input.bodyError } : {}),
+        ...(input.binding !== undefined ? { binding: input.binding } : {}),
+      }),
+    }));
+    const body: unknown = await response.json();
+    if (!response.ok) {
+      const rawCode = isRecord(body) && typeof body.code === "string" ? body.code : "tailnet_binding_failed";
+      const authFailed = isRecord(body) && body.auth_failed === true;
+      if (authFailed) {
+        const mapped = mapRegistryAuthCode(rawCode);
+        if (mapped === "device_revoked" || mapped === "device_suspended") {
+          return { ok: false, code: mapped, status: 403 };
+        }
+        const status = response.status === 503 || response.status === 413 || response.status === 400 || response.status === 403
+          ? response.status
+          : 401;
+        return {
+          ok: false,
+          code: status === 401 ? "link_auth_failed" : mapped,
+          status,
+        };
+      }
+      return {
+        ok: false,
+        code: rawCode,
+        status: response.status,
+      };
+    }
+    if (!isRecord(body) || body.ok !== true || typeof body.device_id !== "string" || typeof body.unbound !== "boolean") {
+      return { ok: false, code: "invalid_registry_response", status: 503 };
+    }
+    return {
+      ok: true,
+      device_id: body.device_id,
+      unbound: body.unbound,
+      binding: (body.binding as DeviceTailnetBinding | null) ?? null,
     };
   } catch {
     return { ok: false, code: "device_registry_unavailable", status: 503 };
@@ -1229,6 +1450,7 @@ export async function authenticateModeAwareDevice(
     allowInactive?: boolean;
     ownerWorkstationId?: string;
     precomputedBodySha256?: string;
+    projectExecutionFence?: boolean;
   },
 ): Promise<ModeAwareDeviceAuthResult> {
   const modeRes = resolveDeviceAuthMode(env);
@@ -1315,7 +1537,12 @@ export async function authenticateModeAwareDevice(
     registry,
     options.workstationId,
     presentation.credential,
-    options.ownerWorkstationId ? { ownerWorkstationId: options.ownerWorkstationId } : undefined,
+    (options.ownerWorkstationId || options.projectExecutionFence)
+      ? {
+          ...(options.ownerWorkstationId ? { ownerWorkstationId: options.ownerWorkstationId } : {}),
+          ...(options.projectExecutionFence ? { projectExecutionFence: true } : {}),
+        }
+      : undefined,
   );
   if (!bearerAuth.ok) {
     const status = bearerAuth.code === "device_revoked" || bearerAuth.code === "device_suspended" ? 403 : 401;

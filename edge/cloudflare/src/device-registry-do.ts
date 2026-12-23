@@ -50,12 +50,20 @@ import {
   newDirectTokenId,
 } from "./direct-token-crypto.js";
 import { executeFleetControl, isFleetControlMethod, type FleetControllerAuthority } from "./fleet-control.js";
+import {
+  STATELESS_CHALLENGE_FUTURE_SKEW_MS,
+  deriveStatelessChallengeNonce,
+  isStatelessChallengeId,
+  parseStatelessChallengeId,
+} from "./stateless-challenge.js";
 
 const DEVICE_PREFIX = "device:";
 const WORKSTATION_PREFIX = "workstation:";
 const PAIRING_PREFIX = "pairing:";
 const CREDENTIAL_PREFIX = "credential:";
 const CHALLENGE_PREFIX = "challenge:";
+const USED_CHALLENGE_PREFIX = "used_challenge:";
+const MAX_MEMORY_STATELESS_CHALLENGES = 2048;
 const SECURITY_ALERTS_KEY = "security_alerts:v1";
 const TAILNET_PREFIX = "tailnet:";
 const DIRECT_TOKEN_PREFIX = "dtok:";
@@ -246,6 +254,8 @@ export class DeviceRegistryDO {
   private deviceWriteEpoch = 0;
   /** In-memory observation of recent auth method per device (0 DO writes on bearer path). */
   private readonly lastAuthObserved = new Map<string, { method: DeviceAuthMethod; at_ms: number }>();
+  /** Bounded in-memory replay cache for stateless HMAC challenges. */
+  private readonly consumedStatelessChallenges = new Map<string, number>();
 
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {}
 
@@ -351,6 +361,9 @@ export class DeviceRegistryDO {
     if (request.method === "POST" && url.pathname === "/internal/devices/tailnet-binding") {
       return this.upsertTailnetBinding(request);
     }
+    if (request.method === "POST" && url.pathname === "/internal/devices/tailnet-binding-authenticated") {
+      return this.upsertTailnetBindingAuthenticated(request);
+    }
     if (request.method === "POST" && url.pathname === "/internal/devices/direct-tokens/issue") {
       return this.issueDirectToken(request);
     }
@@ -359,6 +372,9 @@ export class DeviceRegistryDO {
     }
     if (request.method === "GET" && url.pathname === "/internal/devices/direct-tokens/sync") {
       return this.syncDirectTokens(url);
+    }
+    if (request.method === "POST" && url.pathname === "/internal/devices/direct-tokens/sync-authenticated") {
+      return this.syncDirectTokensAuthenticated(request);
     }
     if (request.method === "POST" && url.pathname === "/internal/devices/upgrade-bridge/consume") {
       return this.consumeUpgradeBridge(request);
@@ -827,6 +843,19 @@ export class DeviceRegistryDO {
     return json(result);
   }
 
+  private pruneConsumedStatelessChallenges(now: number): void {
+    for (const [id, expiresAtMs] of this.consumedStatelessChallenges) {
+      if (expiresAtMs <= now) {
+        this.consumedStatelessChallenges.delete(id);
+      }
+    }
+    while (this.consumedStatelessChallenges.size > MAX_MEMORY_STATELESS_CHALLENGES) {
+      const oldest = this.consumedStatelessChallenges.keys().next().value;
+      if (oldest === undefined) break;
+      this.consumedStatelessChallenges.delete(oldest);
+    }
+  }
+
   private async authenticateDevice(request: Request): Promise<Response> {
     let body: unknown;
     try {
@@ -834,17 +863,41 @@ export class DeviceRegistryDO {
     } catch {
       return json({ ok: false, code: "bad_request" }, 400);
     }
+    const outcome = await this.verifyDeviceAuthPayload(body);
+    if (!outcome.ok) return json({ ok: false, code: outcome.code }, outcome.status);
+    return json(outcome);
+  }
+
+  private async verifyDeviceAuthPayload(
+    body: unknown,
+    options?: {
+      allowInactive?: boolean;
+      replayMode?: "durable" | "memory";
+      projectExecutionFence?: boolean;
+    },
+  ): Promise<
+    | {
+        ok: true;
+        device_id: string;
+        credential_id: string | null;
+        auth_method: DeviceAuthMethod;
+        authorization?: DeviceRecord["authorization"];
+        matches_owner_workstation?: boolean;
+      }
+    | { ok: false; status: number; code: string }
+  > {
     if (!isRecord(body) || !isWorkstationId(body.workstation_id)) {
-      return json({ ok: false, code: "bad_request" }, 400);
+      return { ok: false, status: 400, code: "bad_request" };
     }
-    const allowInactive = body.allow_inactive === true;
+    const allowInactive = options?.allowInactive ?? (body.allow_inactive === true);
+    const replayMode = options?.replayMode === "memory" ? "memory" : "durable";
     const ownerWorkstationId = body.owner_workstation_id === undefined
       ? null
       : isWorkstationId(body.owner_workstation_id)
         ? body.owner_workstation_id
         : undefined;
     if (ownerWorkstationId === undefined) {
-      return json({ ok: false, code: "bad_request" }, 400);
+      return { ok: false, status: 400, code: "bad_request" };
     }
 
     if (body.auth_scheme === ED25519_AUTH_SCHEME) {
@@ -860,11 +913,133 @@ export class DeviceRegistryDO {
         ? body.body_sha256.toLowerCase()
         : EMPTY_BODY_SHA256;
       if (!isChallengeId(challengeId) || !requestHost || !requestMethod || !requestPath || !expectedPurpose) {
-        return json({ ok: false, code: "bad_request" }, 400);
+        return { ok: false, status: 400, code: "bad_request" };
       }
       const sigBytes = parseEd25519SignatureStrict(signatureB64u);
-      const challengeKey = CHALLENGE_PREFIX + await sha256Hex(challengeId);
+      const challengeIdSha256 = await sha256Hex(challengeId);
       const now = Date.now();
+      const shouldProjectFence = expectedPurpose === "ws_link";
+
+      if (isStatelessChallengeId(challengeId)) {
+        if (expectedPurpose !== "authenticate") {
+          return { ok: false, status: 401, code: "challenge_purpose_mismatch" };
+        }
+        if (typeof this.env.LINK_SHARED_SECRET !== "string" || this.env.LINK_SHARED_SECRET.length === 0) {
+          return { ok: false, status: 401, code: "challenge_not_found" };
+        }
+        const parsedChallenge = parseStatelessChallengeId(challengeId);
+        if (!parsedChallenge) {
+          return { ok: false, status: 401, code: "challenge_not_found" };
+        }
+        if (parsedChallenge.issuedAtMs > now + STATELESS_CHALLENGE_FUTURE_SKEW_MS) {
+          return { ok: false, status: 401, code: "challenge_not_found" };
+        }
+        if (parsedChallenge.expiresAtMs <= now) {
+          return { ok: false, status: 401, code: "challenge_expired" };
+        }
+        if (this.consumedStatelessChallenges.has(challengeId)) {
+          return { ok: false, status: 401, code: "challenge_not_found" };
+        }
+        const deviceId = await this.state.storage.get<string>(WORKSTATION_PREFIX + body.workstation_id);
+        if (!deviceId) return { ok: false, status: 401, code: "device_not_found" };
+        const device = await this.cachedDevice(deviceId);
+        if (!device) return { ok: false, status: 409, code: "registry_corrupt" };
+        if (!allowInactive) {
+          if (device.authorization === "revoked") return { ok: false, status: 403, code: "device_revoked" };
+          if (device.authorization === "suspended") return { ok: false, status: 403, code: "device_suspended" };
+        }
+        if (!device.public_key_b64u) {
+          return { ok: false, status: 401, code: "device_public_key_missing" };
+        }
+        const pubBytes = parseEd25519PublicKeyStrict(device.public_key_b64u);
+        if (!pubBytes || !sigBytes) {
+          return { ok: false, status: 401, code: "link_auth_failed" };
+        }
+        const nonce = await deriveStatelessChallengeNonce(this.env.LINK_SHARED_SECRET, {
+          challengeId,
+          workstationId: body.workstation_id,
+          boundHost: requestHost,
+          purpose: "authenticate",
+        });
+        const signingInput = buildDeviceAuthSigningInput({
+          purpose: expectedPurpose,
+          host: requestHost,
+          method: requestMethod,
+          path: requestPath,
+          workstationId: body.workstation_id,
+          challengeId,
+          nonce,
+          bodySha256,
+        });
+        if (!(await verifyEd25519Strict(pubBytes, sigBytes, signingInput))) {
+          return { ok: false, status: 401, code: "link_auth_failed" };
+        }
+        if (this.consumedStatelessChallenges.has(challengeId)) {
+          return { ok: false, status: 401, code: "challenge_not_found" };
+        }
+        this.consumedStatelessChallenges.set(challengeId, parsedChallenge.expiresAtMs);
+        this.pruneConsumedStatelessChallenges(now);
+
+        if (replayMode === "durable") {
+          const usedKey = USED_CHALLENGE_PREFIX + challengeIdSha256;
+          const mutated: [string, DeviceRecord][] = [];
+          const durableOutcome = await this.state.storage.transaction(async (tx) => {
+            const alreadyUsed = await tx.get<number>(usedKey);
+            if (alreadyUsed !== undefined) {
+              return { ok: false as const, status: 401, code: "challenge_not_found" as const };
+            }
+            await tx.put(usedKey, parsedChallenge.expiresAtMs);
+            const existingUsed = await tx.list<number>({ prefix: USED_CHALLENGE_PREFIX, limit: 32 });
+            const expiredKeys: string[] = [];
+            for (const [key, exp] of existingUsed) {
+              if (key !== usedKey && (typeof exp !== "number" || exp <= now)) {
+                expiredKeys.push(key);
+              }
+            }
+            if (expiredKeys.length > 0) {
+              await tx.delete(expiredKeys);
+            }
+            if (!allowInactive && device.last_auth_method !== "ed25519") {
+              const updated: DeviceRecord = {
+                ...device,
+                last_auth_method: "ed25519",
+                last_auth_at_ms: now,
+              };
+              await tx.put(DEVICE_PREFIX + device.device_id, updated);
+              mutated.push([device.device_id, updated]);
+            }
+            return { ok: true as const };
+          }).catch((err) => {
+            this.noteDevicesRollback();
+            throw err;
+          });
+          if (mutated.length > 0) this.noteDevicesChanged(mutated);
+          if (!durableOutcome.ok) return durableOutcome;
+        } else if (!allowInactive && device.last_auth_method !== "ed25519") {
+          const updated: DeviceRecord = {
+            ...device,
+            last_auth_method: "ed25519",
+            last_auth_at_ms: now,
+          };
+          await this.state.storage.put(DEVICE_PREFIX + device.device_id, updated);
+          this.noteDevicesChanged([[device.device_id, updated]]);
+        }
+
+        const matchesOwnerWorkstation = ownerWorkstationId !== null
+          ? (await this.state.storage.get<string>(WORKSTATION_PREFIX + ownerWorkstationId)) === device.device_id
+          : undefined;
+        this.lastAuthObserved.set(device.device_id, { method: "ed25519", at_ms: now });
+        return {
+          ok: true,
+          device_id: device.device_id,
+          credential_id: device.credential_id ?? null,
+          auth_method: "ed25519",
+          ...(allowInactive ? { authorization: device.authorization } : {}),
+          ...(matchesOwnerWorkstation !== undefined ? { matches_owner_workstation: matchesOwnerWorkstation } : {}),
+        };
+      }
+
+      const challengeKey = CHALLENGE_PREFIX + challengeIdSha256;
       const mutated: [string, DeviceRecord][] = [];
       let fenceDevice: DeviceRecord | null = null;
 
@@ -929,7 +1104,7 @@ export class DeviceRegistryDO {
         const matchesOwnerWorkstation = ownerWorkstationId !== null
           ? (await tx.get<string>(WORKSTATION_PREFIX + ownerWorkstationId)) === device.device_id
           : undefined;
-        if (device.authorization === "active") {
+        if (shouldProjectFence && device.authorization === "active") {
           fenceDevice = device;
         }
         this.lastAuthObserved.set(device.device_id, { method: "ed25519", at_ms: now });
@@ -947,56 +1122,56 @@ export class DeviceRegistryDO {
       });
       if (mutated.length > 0) this.noteDevicesChanged(mutated);
       if (fenceDevice) await this.projectExecutionFence(fenceDevice);
-      if (!outcome.ok) return json({ ok: false, code: outcome.code }, outcome.status);
-      return json(outcome);
+      return outcome;
     }
 
     if (!isCredentialVerifier(body.credential_verifier_sha256)) {
-      return json({ ok: false, code: "bad_request" }, 400);
+      return { ok: false, status: 400, code: "bad_request" };
     }
     const deviceId = await this.state.storage.get<string>(WORKSTATION_PREFIX + body.workstation_id);
-    if (!deviceId) return json({ ok: false, code: "device_not_found" }, 401);
+    if (!deviceId) return { ok: false, status: 401, code: "device_not_found" };
     const device = await this.cachedDevice(deviceId);
-    if (!device) return json({ ok: false, code: "registry_corrupt" }, 409);
+    if (!device) return { ok: false, status: 409, code: "registry_corrupt" };
     if (!allowInactive) {
-      if (device.authorization === "revoked") return json({ ok: false, code: "device_revoked" }, 403);
-      if (device.authorization === "suspended") return json({ ok: false, code: "device_suspended" }, 403);
+      if (device.authorization === "revoked") return { ok: false, status: 403, code: "device_revoked" };
+      if (device.authorization === "suspended") return { ok: false, status: 403, code: "device_suspended" };
     }
     if (!device.credential_id) {
       // BLOCKER-1: pure-pubkey devices MUST return non-legacy-eligible code so
       // LINK_SHARED_SECRET fallback can never be triggered.
       if (typeof device.public_key_b64u === "string" && device.public_key_b64u.length > 0) {
-        return json({ ok: false, code: "device_pubkey_only" }, 401);
+        return { ok: false, status: 401, code: "device_pubkey_only" };
       }
-      return json({ ok: false, code: "device_credential_missing" }, 401);
+      return { ok: false, status: 401, code: "device_credential_missing" };
     }
 
     const credential = await this.state.storage.get<DeviceCredentialRecord>(CREDENTIAL_PREFIX + device.credential_id);
     if (!credential || credential.device_id !== device.device_id || credential.workstation_id !== device.workstation_id) {
-      return json({ ok: false, code: "registry_corrupt" }, 409);
+      return { ok: false, status: 409, code: "registry_corrupt" };
     }
     if (!constantTimeEqual(enc.encode(credential.verifier_sha256), enc.encode(body.credential_verifier_sha256))) {
-      return json({ ok: false, code: "link_auth_failed" }, 401);
+      return { ok: false, status: 401, code: "link_auth_failed" };
     }
     // Zero DO storage writes on bearer auth path: track in memory only.
     this.lastAuthObserved.set(device.device_id, { method: "bearer", at_ms: Date.now() });
     const matchesOwnerWorkstation = ownerWorkstationId !== null
       ? (await this.state.storage.get<string>(WORKSTATION_PREFIX + ownerWorkstationId)) === device.device_id
       : undefined;
-    if (device.authorization === "active") {
+    const shouldProjectFence = options?.projectExecutionFence ?? (body.project_execution_fence === true);
+    if (shouldProjectFence && device.authorization === "active") {
       // Link authentication is a cheap, infrequent opportunity to seed/refresh
       // the execution fence. Failure is safe: canonical MCP routing will fall
       // back to DeviceRegistryDO until an authoritative bootstrap succeeds.
       await this.projectExecutionFence(device);
     }
-    return json({
+    return {
       ok: true,
       device_id: device.device_id,
       credential_id: credential.credential_id,
       auth_method: "bearer",
       ...(allowInactive ? { authorization: device.authorization } : {}),
       ...(matchesOwnerWorkstation !== undefined ? { matches_owner_workstation: matchesOwnerWorkstation } : {}),
-    });
+    };
   }
 
   private async issueAuthChallenge(request: Request): Promise<Response> {
@@ -1028,7 +1203,10 @@ export class DeviceRegistryDO {
     }
 
     const now = Date.now();
-    const challengeId = `chl_${randomHex(16)}`;
+    // Reserve leading byte 0x53 ('S') for stateless HMAC challenges so DO-stored
+    // and stateless challenge IDs occupy disjoint namespaces.
+    const rawHex = randomHex(16);
+    const challengeId = `chl_${rawHex.startsWith("53") ? `52${rawHex.slice(2)}` : rawHex}`;
     const nonceBytes = new Uint8Array(32);
     crypto.getRandomValues(nonceBytes);
     const nonce = base64urlEncode(nonceBytes);
@@ -1642,6 +1820,64 @@ export class DeviceRegistryDO {
     if (deviceId === null || deviceId !== body.device_id) {
       return json({ ok: false, code: "invalid_device_id" }, 400);
     }
+    return this.applyTailnetBinding(deviceId, body);
+  }
+
+  private async upsertTailnetBindingAuthenticated(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (!isRecord(body)) return json({ ok: false, code: "bad_request" }, 400);
+    const auth = await this.verifyDeviceAuthPayload(body.auth, {
+      allowInactive: false,
+      replayMode: "memory",
+      projectExecutionFence: false,
+    });
+    if (!auth.ok) {
+      return json({ ok: false, code: auth.code, auth_failed: true }, auth.status);
+    }
+    if (isRecord(body.body_error) && typeof body.body_error.code === "string" && typeof body.body_error.status === "number") {
+      return json({ ok: false, code: body.body_error.code }, body.body_error.status);
+    }
+    if (!isRecord(body.binding)) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const allowedKeys = new Set([
+      "device_id",
+      "tailnet_node_stable_id",
+      "tailnet_user_id",
+      "endpoint",
+      "runtime_generation",
+      "instance",
+      "ttl_seconds",
+    ]);
+    for (const key of Object.keys(body.binding)) {
+      if (!allowedKeys.has(key)) return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (body.binding.device_id !== undefined) {
+      const requestedId = typeof body.binding.device_id === "string"
+        ? normalizeDeviceId(body.binding.device_id)
+        : null;
+      if (requestedId === null || requestedId !== auth.device_id) {
+        return json({ ok: false, code: "device_id_mismatch" }, 403);
+      }
+    }
+    if (body.binding.endpoint === null) {
+      if (
+        (body.binding.runtime_generation !== undefined && body.binding.runtime_generation !== null)
+        || (body.binding.instance !== undefined && body.binding.instance !== null)
+        || (body.binding.ttl_seconds !== undefined && body.binding.ttl_seconds !== null)
+      ) {
+        return json({ ok: false, code: "bad_request" }, 400);
+      }
+    }
+    return this.applyTailnetBinding(auth.device_id, body.binding);
+  }
+
+  private async applyTailnetBinding(deviceId: string, body: Record<string, unknown>): Promise<Response> {
     const device = await this.cachedDevice(deviceId);
     if (!device) return json({ ok: false, code: "device_not_found" }, 404);
     if (device.authorization === "revoked") return json({ ok: false, code: "device_revoked" }, 403);
@@ -1947,6 +2183,37 @@ export class DeviceRegistryDO {
     if (targetDeviceId === null || targetDeviceId !== rawTarget) {
       return json({ ok: false, code: "invalid_device_id" }, 400);
     }
+    return this.buildDirectTokenSyncResponse(targetDeviceId);
+  }
+
+  private async syncDirectTokensAuthenticated(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (!isRecord(body)) return json({ ok: false, code: "bad_request" }, 400);
+    const auth = await this.verifyDeviceAuthPayload(body.auth, {
+      allowInactive: true,
+      replayMode: "memory",
+      projectExecutionFence: false,
+    });
+    if (!auth.ok) {
+      return json({ ok: false, code: auth.code, auth_failed: true }, auth.status);
+    }
+    if (body.requested_target_device_id !== undefined && body.requested_target_device_id !== null) {
+      const normalizedTarget = typeof body.requested_target_device_id === "string"
+        ? normalizeDeviceId(body.requested_target_device_id)
+        : null;
+      if (normalizedTarget === null || normalizedTarget !== auth.device_id) {
+        return json({ ok: false, code: "device_id_mismatch" }, 403);
+      }
+    }
+    return this.buildDirectTokenSyncResponse(auth.device_id);
+  }
+
+  private async buildDirectTokenSyncResponse(targetDeviceId: string): Promise<Response> {
     const target = await this.cachedDevice(targetDeviceId);
     if (!target) return json({ ok: false, code: "device_not_found" }, 404);
 
