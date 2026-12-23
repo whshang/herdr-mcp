@@ -1358,6 +1358,14 @@ fn install(paths: &InstallPaths) -> Result<Value, String> {
     write_json_file(&paths.rollback_file, &ready, 0o600)?;
     fs::remove_file(&paths.pending_file)
         .map_err(|error| format!("cannot clear native-host pending install: {error}"))?;
+    let _ = sweep_stale_native_backups_in(
+        &paths.backups_dir,
+        &paths.rollback_file,
+        &paths.pending_file,
+        NATIVE_BACKUP_KEEP_NEWEST,
+        NATIVE_BACKUP_MAX_AGE_MS,
+        now_millis(),
+    );
 
     let runtime_sha256 = file_sha256(&paths.runtime_binary)?;
     let installed = touched_manifest_paths(paths);
@@ -2607,6 +2615,103 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+const NATIVE_BACKUP_KEEP_NEWEST: usize = 3;
+const NATIVE_BACKUP_MAX_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+
+/// Best-effort retention sweep for `native/backups`: keeps at most the newest
+/// 3 snapshots within 14 days, while always preserving any `rollback_id`
+/// referenced by `native/rollback.json` or `native/pending.json`.
+pub(crate) fn sweep_stale_native_backups(paths: &crate::paths::RuntimePaths, now_ms: i64) -> usize {
+    let native_dir = paths.config_dir.join("native");
+    sweep_stale_native_backups_in(
+        &native_dir.join("backups"),
+        &native_dir.join("rollback.json"),
+        &native_dir.join("pending.json"),
+        NATIVE_BACKUP_KEEP_NEWEST,
+        NATIVE_BACKUP_MAX_AGE_MS,
+        now_ms,
+    )
+    .unwrap_or(0)
+}
+
+fn read_protected_rollback_id(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("rollback_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn dir_modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn sweep_stale_native_backups_in(
+    backups_dir: &std::path::Path,
+    rollback_file: &std::path::Path,
+    pending_file: &std::path::Path,
+    keep_newest: usize,
+    max_age_ms: i64,
+    now_ms: i64,
+) -> Result<usize, String> {
+    let meta = match std::fs::symlink_metadata(backups_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(format!("cannot stat native backups dir: {err}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(0);
+    }
+
+    let mut protected = std::collections::BTreeSet::new();
+    if let Some(id) = read_protected_rollback_id(rollback_file) {
+        protected.insert(id);
+    }
+    if let Some(id) = read_protected_rollback_id(pending_file) {
+        protected.insert(id);
+    }
+
+    let entries = std::fs::read_dir(backups_dir)
+        .map_err(|err| format!("cannot read native backups dir: {err}"))?;
+    let mut candidates: Vec<(i64, String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if protected.contains(&name) {
+            continue;
+        }
+        candidates.push((dir_modified_ms(&entry_meta), name, path));
+    }
+
+    // Sort newest first; break ties deterministically by name descending.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut removed = 0usize;
+    for (idx, (mtime_ms, _name, path)) in candidates.into_iter().enumerate() {
+        let too_old = now_ms.saturating_sub(mtime_ms) > max_age_ms;
+        if (idx >= keep_newest || too_old) && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(unix)]
@@ -5419,5 +5524,85 @@ mod tests {
         );
         drop(_again);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sweep_stale_native_backups_preserves_protected_and_caps_count() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-native-backup-sweep-{}-{nanos}",
+            std::process::id()
+        ));
+        let native_dir = dir.join("native");
+        let backups_dir = native_dir.join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let rollback_file = native_dir.join("rollback.json");
+        let pending_file = native_dir.join("pending.json");
+
+        std::fs::write(
+            &rollback_file,
+            r#"{"rollback_id":"nhost-protected-rollback"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &pending_file,
+            r#"{"rollback_id":"nhost-protected-pending"}"#,
+        )
+        .unwrap();
+
+        for name in [
+            "nhost-protected-rollback",
+            "nhost-protected-pending",
+            "nhost-01",
+            "nhost-02",
+            "nhost-03",
+            "nhost-04",
+            "nhost-05",
+        ] {
+            std::fs::create_dir_all(backups_dir.join(name)).unwrap();
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        // All dirs were just created (< 14 days), so keep_newest=3 removes 2 oldest
+        // non-protected dirs ("nhost-01", "nhost-02").
+        let removed = sweep_stale_native_backups_in(
+            &backups_dir,
+            &rollback_file,
+            &pending_file,
+            3,
+            14 * 24 * 60 * 60 * 1000,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(removed, 2);
+        assert!(backups_dir.join("nhost-protected-rollback").exists());
+        assert!(backups_dir.join("nhost-protected-pending").exists());
+        assert!(backups_dir.join("nhost-05").exists());
+        assert!(backups_dir.join("nhost-04").exists());
+        assert!(backups_dir.join("nhost-03").exists());
+        assert!(!backups_dir.join("nhost-02").exists());
+        assert!(!backups_dir.join("nhost-01").exists());
+
+        // Fast-forward > 14 days: remaining non-protected dirs are pruned while
+        // protected rollback/pending dirs stay intact.
+        let future_ms = now_ms + 15 * 24 * 60 * 60 * 1000;
+        let removed_old = sweep_stale_native_backups_in(
+            &backups_dir,
+            &rollback_file,
+            &pending_file,
+            3,
+            14 * 24 * 60 * 60 * 1000,
+            future_ms,
+        )
+        .unwrap();
+        assert_eq!(removed_old, 3);
+        assert!(backups_dir.join("nhost-protected-rollback").exists());
+        assert!(backups_dir.join("nhost-protected-pending").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
