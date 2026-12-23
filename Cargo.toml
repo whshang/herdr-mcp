@@ -23,6 +23,7 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
 [profile.release.package."*"]
 opt-level = "z"
@@ -36,16 +37,6 @@ opt-level = "z"
 [profile.release.package.sha2]
 opt-level = 3
 [profile.release.package.cpufeatures]
-opt-level = 3
-[profile.release.package.aws-lc-sys]
-opt-level = 3
-[profile.release.package.aws-lc-rs]
-opt-level = 3
-[profile.release.package.rustls-webpki]
-opt-level = 3
-[profile.release.package.sigstore-crypto]
-opt-level = 3
-[profile.release.package.sigstore-verify]
 opt-level = 3
 [profile.release.package.regex-automata]
 opt-level = 3
