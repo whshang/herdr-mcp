@@ -135,8 +135,8 @@ async function forwardInspect(subject, requestId, deadlineMs) {
   return { status: res.status, body: await res.json() };
 }
 
-test("user sees periodic real-path probe stay healthy with bounded DO writes | Given a connected workstation | When 55s liveness probes run even with negative heartbeat jitter | Then probes fire on the second 30s beat, health stays ok, and repeated probes write zero session rows", async () => {
-  assert.equal(LIVENESS_PROBE_INTERVAL_MS, 55_000);
+test("user sees periodic real-path probe stay healthy with bounded DO writes | Given a connected workstation | When 300s liveness probes run even with negative heartbeat jitter | Then probes fire once the interval elapses, health stays ok, and repeated probes write zero session rows", async () => {
+  assert.equal(LIVENESS_PROBE_INTERVAL_MS, 300_000);
   await withFakeNow(async (clock) => {
     const storage = new FakeStorage();
     const sock = makeFakeSocket();
@@ -165,8 +165,8 @@ test("user sees periodic real-path probe stay healthy with bounded DO writes | G
     storage.mutations.length = 0;
     sock.sent.length = 0;
 
-    // 29.5s + 29.5s = 59s >= 55s: triggers periodic status query=true even when heartbeats arrive slightly early.
-    clock.now += 29_500;
+    // Advance past LIVENESS_PROBE_INTERVAL_MS even when heartbeats arrive slightly early.
+    clock.now += LIVENESS_PROBE_INTERVAL_MS - 29_500;
     await subject.webSocketMessage(sock.ws, heartbeatFrame(clock.now));
     assert.equal(sock.sent.length, 1);
     assert.equal(sock.sent[0].kind, "status");
@@ -188,12 +188,15 @@ test("user sees periodic real-path probe stay healthy with bounded DO writes | G
     assert.deepEqual(storage.mutations, [], "steady healthy status reply must not write DO storage");
     assert.equal((await readInternalStatus(subject)).runtimeHealth, "ok");
 
-    // Another 30s heartbeat: regular status reply (not query=true), zero DO storage writes.
+    // Next heartbeat crosses the 5-min last_seen checkpoint; the following 30s beat writes zero DO storage.
     clock.now += 30_000;
     await subject.webSocketMessage(sock.ws, heartbeatFrame(clock.now));
     assert.equal(sock.sent.length, 2);
     assert.equal(sock.sent[1].query, undefined);
     assert.equal(sock.sent[1].healthy, true);
+    storage.mutations.length = 0;
+    clock.now += 30_000;
+    await subject.webSocketMessage(sock.ws, heartbeatFrame(clock.now));
     assert.deepEqual(storage.mutations, [], "steady heartbeat between probes must not write DO storage");
   });
 });
@@ -228,7 +231,7 @@ test("user sees degraded health preserved across heartbeats until recovery | Giv
     assert.equal(parsed.session.runtimeStatus?.health, "degraded");
 
     // Next healthy status reply restores health to "ok".
-    clock.now += 30_000;
+    clock.now += LIVENESS_PROBE_INTERVAL_MS;
     await subject.webSocketMessage(sock.ws, heartbeatFrame(clock.now));
     assert.equal(sock.sent.at(-1)?.query, true);
     await subject.webSocketMessage(
@@ -281,10 +284,10 @@ test("user sees unanswered probe timeout degrade workstation across hibernation 
     await woken.webSocketMessage(sock.ws, heartbeatFrame(clock.now));
     assert.equal(storage.mutations.filter(([op, key]) => op === "put" && key === "session").length, 1);
 
-    storage.mutations.length = 0;
     clock.now += LIVENESS_PROBE_INTERVAL_MS;
     await woken.webSocketMessage(sock.ws, heartbeatFrame(clock.now));
     assert.equal(sock.sent.at(-1)?.query, true);
+    storage.mutations.length = 0;
     clock.now += LIVENESS_PROBE_TIMEOUT_MS;
     await woken.webSocketMessage(sock.ws, heartbeatFrame(clock.now));
     assert.deepEqual(

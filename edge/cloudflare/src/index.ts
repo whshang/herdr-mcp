@@ -59,6 +59,7 @@ import {
   issueAuthChallenge,
   issueDeviceDirectToken,
   listPublicDevices,
+  prepareDeviceAuthPayload,
   readBodyBytesAndJsonBounded,
   renameRegisteredDevice,
   rebindRegisteredDeviceCredential,
@@ -68,7 +69,9 @@ import {
   resolveDeviceRoute,
   selfClaimDevicePublicKey,
   syncDeviceDirectTokens,
+  syncDeviceDirectTokensAuthenticated,
   upsertDeviceTailnetBinding,
+  upsertDeviceTailnetBindingAuthenticated,
 } from "./device-directory.js";
 import {
   loadDirectTokenKeyring,
@@ -77,7 +80,9 @@ import {
   type DirectRevocationSnapshot,
   type DirectTokenClaims,
 } from "./direct-token-crypto.js";
-import { normalizeDeviceId } from "./device-model.js";
+import { isWorkstationId, normalizeDeviceId } from "./device-model.js";
+import { EMPTY_BODY_SHA256 } from "./device-ed25519.js";
+import { issueStatelessAuthChallenge } from "./stateless-challenge.js";
 import {
   authenticateMcpRequest,
   type AuthPageAssistGrant,
@@ -989,6 +994,33 @@ export default {
           return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
         }
       }
+      const requestedPurpose = parsed.value.purpose === undefined ? "authenticate" : parsed.value.purpose;
+      if (
+        requestedPurpose === "authenticate"
+        && typeof env.LINK_SHARED_SECRET === "string"
+        && env.LINK_SHARED_SECRET.length > 0
+      ) {
+        if (!isWorkstationId(parsed.value.workstation_id)) {
+          return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+        }
+        if (
+          parsed.value.ttl_seconds !== undefined
+          && (
+            typeof parsed.value.ttl_seconds !== "number"
+            || !Number.isSafeInteger(parsed.value.ttl_seconds)
+            || parsed.value.ttl_seconds < 15
+            || parsed.value.ttl_seconds > 120
+          )
+        ) {
+          return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+        }
+        const issued = await issueStatelessAuthChallenge(env.LINK_SHARED_SECRET, {
+          workstationId: parsed.value.workstation_id,
+          boundHost,
+          ...(parsed.value.ttl_seconds !== undefined ? { ttlSeconds: parsed.value.ttl_seconds } : {}),
+        });
+        return noStoreJsonResponse(issued, 200);
+      }
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
       const issued = await issueAuthChallenge(registry, {
         workstation_id: parsed.value.workstation_id,
@@ -1370,72 +1402,30 @@ export default {
     // require real per-device credentials (or Worker operator for revoke) and
     // explicitly reject legacy LINK_SHARED_SECRET and OAuth Connector tokens.
     if (request.method === "POST" && url.pathname === "/devices/tailnet-binding") {
-      const deviceAuth = await authenticateStrictDevice(request, env);
-      if (!deviceAuth.ok) {
-        return noStoreJsonResponse({ ok: false, code: deviceAuth.code }, deviceAuth.status);
+      const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
+      if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) {
+        return noStoreJsonResponse({ ok: false, code: "link_auth_failed" }, 401);
       }
-      const parsed = await readBodyBounded(request, 8 * 1024);
-      if (!parsed.ok || !isRecord(parsed.value)) {
-        const code = parsed.ok ? "bad_request" : parsed.code;
-        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      const bodyRead = await readBodyBytesAndJsonBounded(request, 8 * 1024);
+      const prepared = await prepareDeviceAuthPayload(request, env, {
+        workstationId,
+        precomputedBodySha256: bodyRead.ok ? bodyRead.bodySha256 : EMPTY_BODY_SHA256,
+      });
+      if (!prepared.ok) {
+        const status = prepared.status === 503 || prepared.status === 413 || prepared.status === 400 || prepared.status === 403
+          ? prepared.status
+          : 401;
+        return noStoreJsonResponse({ ok: false, code: status === 401 ? "link_auth_failed" : prepared.code }, status);
       }
-      const allowedKeys = new Set([
-        "device_id",
-        "tailnet_node_stable_id",
-        "tailnet_user_id",
-        "endpoint",
-        "runtime_generation",
-        "instance",
-        "ttl_seconds",
-      ]);
-      for (const key of Object.keys(parsed.value)) {
-        if (!allowedKeys.has(key)) return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
-      }
-      if (parsed.value.device_id !== undefined) {
-        const requestedId = typeof parsed.value.device_id === "string"
-          ? normalizeDeviceId(parsed.value.device_id)
+      const bodyError = !bodyRead.ok
+        ? { code: bodyRead.code, status: bodyRead.status }
+        : !isRecord(bodyRead.value)
+          ? { code: "bad_request", status: 400 }
           : null;
-        if (requestedId === null || requestedId !== deviceAuth.device_id) {
-          return noStoreJsonResponse({ ok: false, code: "device_id_mismatch" }, 403);
-        }
-      }
       const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-      if (parsed.value.endpoint === null) {
-        if (
-          (parsed.value.runtime_generation !== undefined && parsed.value.runtime_generation !== null)
-          || (parsed.value.instance !== undefined && parsed.value.instance !== null)
-          || (parsed.value.ttl_seconds !== undefined && parsed.value.ttl_seconds !== null)
-        ) {
-          return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
-        }
-        const result = await upsertDeviceTailnetBinding(registry, {
-          device_id: deviceAuth.device_id,
-          endpoint: null,
-          ...(parsed.value.tailnet_node_stable_id !== undefined
-            ? { tailnet_node_stable_id: parsed.value.tailnet_node_stable_id as string }
-            : {}),
-          ...(parsed.value.tailnet_user_id !== undefined
-            ? { tailnet_user_id: parsed.value.tailnet_user_id as string }
-            : {}),
-        });
-        return result.ok
-          ? noStoreJsonResponse({
-              ok: true,
-              device_id: result.device_id,
-              unbound: result.unbound,
-              binding: result.binding,
-            })
-          : noStoreJsonResponse({ ok: false, code: result.code }, result.status);
-      }
-
-      const result = await upsertDeviceTailnetBinding(registry, {
-        device_id: deviceAuth.device_id,
-        tailnet_node_stable_id: parsed.value.tailnet_node_stable_id as string,
-        tailnet_user_id: parsed.value.tailnet_user_id as string,
-        endpoint: parsed.value.endpoint as { ip: string; port: number },
-        runtime_generation: parsed.value.runtime_generation as string,
-        instance: parsed.value.instance as string,
-        ...(parsed.value.ttl_seconds !== undefined ? { ttl_seconds: parsed.value.ttl_seconds as number } : {}),
+      const result = await upsertDeviceTailnetBindingAuthenticated(registry, {
+        auth: prepared.payload,
+        ...(bodyError ? { bodyError } : { binding: bodyRead.ok && isRecord(bodyRead.value) ? bodyRead.value : undefined }),
       });
       return result.ok
         ? noStoreJsonResponse({
@@ -1561,25 +1551,31 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/devices/direct-tokens/sync") {
-      const deviceAuth = await authenticateStrictDeviceForDirectSync(request, env);
-      if (!deviceAuth.ok) {
-        return noStoreJsonResponse({ ok: false, code: deviceAuth.code }, deviceAuth.status);
+      const workstationId = request.headers.get("x-herdr-workstation")?.trim() ?? "";
+      if (!workstationId || !/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) {
+        return noStoreJsonResponse({ ok: false, code: "link_auth_failed" }, 401);
       }
-      const requestedTarget = url.searchParams.get("target_device_id");
-      if (requestedTarget !== null) {
-        const normalizedTarget = normalizeDeviceId(requestedTarget);
-        if (normalizedTarget === null || normalizedTarget !== deviceAuth.device_id) {
-          return noStoreJsonResponse({ ok: false, code: "device_id_mismatch" }, 403);
-        }
+      const prepared = await prepareDeviceAuthPayload(request, env, {
+        workstationId,
+        allowInactive: true,
+      });
+      if (!prepared.ok) {
+        const status = prepared.status === 503 || prepared.status === 413 || prepared.status === 400 || prepared.status === 403
+          ? prepared.status
+          : 401;
+        return noStoreJsonResponse({ ok: false, code: status === 401 ? "link_auth_failed" : prepared.code }, status);
+      }
+      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
+      const synced = await syncDeviceDirectTokensAuthenticated(registry, {
+        auth: prepared.payload,
+        requestedTargetDeviceId: url.searchParams.get("target_device_id"),
+      });
+      if (!synced.ok) {
+        return noStoreJsonResponse({ ok: false, code: synced.code }, synced.status);
       }
       const loaded = await loadDirectTokenKeyring(env);
       if (!loaded.ok) {
         return noStoreJsonResponse({ ok: false, code: loaded.code }, 503);
-      }
-      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-      const synced = await syncDeviceDirectTokens(registry, deviceAuth.device_id);
-      if (!synced.ok) {
-        return noStoreJsonResponse({ ok: false, code: synced.code }, synced.status);
       }
       const snapshot: DirectRevocationSnapshot = {
         v: 1,
@@ -1666,6 +1662,7 @@ export default {
       const deviceAuth = await authenticateModeAwareDevice(request, env, {
         workstationId,
         expectedPurpose: "ws_link",
+        projectExecutionFence: true,
       });
       let authenticatedBy: "device" | "legacy" | null = deviceAuth.ok ? "device" : null;
 
