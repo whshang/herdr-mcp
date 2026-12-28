@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.7.4 — 2026-12-28
+
+> 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.4.md](docs/releases/v1.7.4.md)。本版本基于 `main`（`ed6e144e`），修复 `herdr_exec` 与 Edge/Link 同秒超时撞车并补齐 Edge `herdr_call` 只读方法白名单（保持 `state_schema: 16`、`config.json` 与线缆 `MAX_TIMEOUT_MS = 60_000` 向后兼容）。
+
+- **修复 `herdr_exec` 超时预算撞车与 Edge 只读白名单对齐（#1389）：** 在 `edge/cloudflare/src/mcp-handler.ts` 中为省略 `timeout_ms` 的 `herdr_exec` 默认赋予 `35s` Edge 预算（`30s` 默认执行时间 + `5s` 结算余量，`herdr_inspect` 维持 `30s`，显式 `timeout_ms` 维持上限 `65s`）；在 `crates/herdr-mcp/src/link/{request_core,runner,local_mcp}.rs` 中仅对触及 `60s` 线缆上限的 `herdr_exec` 增加 `5s` 内部结算余量（至 `65s`），保持 `herdr-relay` `MAX_TIMEOUT_MS = 60_000` 与既有 `1.7.x` Link 100% 兼容；在 `edge/cloudflare/src/limits.ts` 的 `READ_HERDR_CALL_METHODS` 中补入 `herdr_mcp.terminal.view.format` 与 `herdr_mcp.terminal.view.blob_read` 以对齐 Rust 只读判定。
+
 ## v1.7.3 — 2026-12-23
 
 > 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.3.md](docs/releases/v1.7.3.md)。本版本基于 `main`（`cc83602b`），围绕常驻运行时内存、SQLite 空间膨胀、磁盘日志/备份残留与二进制体积进行系统性瘦身（保持 `state_schema: 16` 与 `config.json` 向后兼容）。
