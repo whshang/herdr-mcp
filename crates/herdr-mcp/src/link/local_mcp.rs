@@ -33,7 +33,9 @@ use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
-use super::request_core::{RuntimeRequest, dedupe_kinds_from_discover};
+use super::request_core::{
+    RuntimeRequest, apply_exec_settlement_grace, dedupe_kinds_from_discover,
+};
 use crate::relay::protocol::RuntimeContractInfo;
 
 pub const LOCAL_MCP_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8772/mcp";
@@ -1091,6 +1093,7 @@ impl LocalMcpTransport {
 
         let rpc_id = self.next_rpc_id();
         let timeout_hint_ms = request.timeout_hint_ms();
+        let operation = request.operation.clone();
         let webchat_grants_header =
             match Self::webchat_control_grants_header(request.trace.as_ref()) {
                 Ok(value) => value,
@@ -1186,11 +1189,12 @@ impl LocalMcpTransport {
             );
         }
 
-        let timeout_ms = clamp_request_timeout(
+        let base_timeout_ms = clamp_request_timeout(
             timeout_hint_ms,
             self.default_timeout_ms,
             self.max_timeout_ms,
         );
+        let timeout_ms = apply_exec_settlement_grace(&operation, base_timeout_ms);
         let request_id = request.request_id;
         let nonce = self.next_nonce();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -2541,5 +2545,36 @@ mod webchat_any_provider_link_tests {
             }
         });
         assert!(LocalMcpTransport::relayed_source_turn_header(excessive_ttl.as_object()).is_err());
+    }
+
+    #[test]
+    fn local_mcp_timeout_extends_only_capped_herdr_exec_requests() {
+        let clamped_exec = clamp_request_timeout(
+            Some(60_000.0),
+            LOCAL_MCP_DEFAULT_TIMEOUT_MS,
+            LOCAL_MCP_MAX_TIMEOUT_MS,
+        );
+        assert_eq!(
+            apply_exec_settlement_grace("herdr_exec", clamped_exec),
+            65_000
+        );
+        let clamped_short = clamp_request_timeout(
+            Some(15_000.0),
+            LOCAL_MCP_DEFAULT_TIMEOUT_MS,
+            LOCAL_MCP_MAX_TIMEOUT_MS,
+        );
+        assert_eq!(
+            apply_exec_settlement_grace("herdr_exec", clamped_short),
+            15_000
+        );
+        let clamped_inspect = clamp_request_timeout(
+            Some(60_000.0),
+            LOCAL_MCP_DEFAULT_TIMEOUT_MS,
+            LOCAL_MCP_MAX_TIMEOUT_MS,
+        );
+        assert_eq!(
+            apply_exec_settlement_grace("herdr_inspect", clamped_inspect),
+            60_000
+        );
     }
 }

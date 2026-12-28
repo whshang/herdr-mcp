@@ -312,6 +312,8 @@ const TRANSIENT_EDGE_HTTP_RETRY_AFTER_MAX_MS = 2_000;
 const REMOTE_PANE_WAIT_TIMEOUT_MS = 20_000;
 /** `terminal.wait` has a shorter runtime-owned observation budget. */
 const REMOTE_TERMINAL_WAIT_TIMEOUT_MS = 15_000;
+/** Default synchronous `herdr_exec` tool timeout (`utility_exec::DEFAULT_TIMEOUT_MS`). */
+const HERDR_EXEC_DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 
 function remoteWaitTimeoutMs(method: unknown): number | null {
   if (method === "pane.wait_for_output") return REMOTE_PANE_WAIT_TIMEOUT_MS;
@@ -2073,11 +2075,13 @@ export async function handleMcp(
         };
     const browserSessionCreate = name === "herdr_call"
       && runtimeArgs.method === "herdr_mcp.browser_session.create";
-    const requestBudgetMs = requestedToolTimeoutMs === undefined
+    const effectiveToolTimeoutMs = requestedToolTimeoutMs
+      ?? (name === "herdr_exec" ? HERDR_EXEC_DEFAULT_TOOL_TIMEOUT_MS : undefined);
+    const requestBudgetMs = effectiveToolTimeoutMs === undefined
       ? (browserSessionCreate ? MAX_REQUEST_TIMEOUT_MS : deps.limits.requestTimeoutMs)
       : Math.min(
           MAX_REQUEST_TIMEOUT_MS,
-          Math.max(deps.limits.requestTimeoutMs, requestedToolTimeoutMs + REQUEST_SETTLEMENT_GRACE_MS),
+          Math.max(deps.limits.requestTimeoutMs, effectiveToolTimeoutMs + REQUEST_SETTLEMENT_GRACE_MS),
         );
     const internal: InternalForwardRequest = {
       kind: "request",

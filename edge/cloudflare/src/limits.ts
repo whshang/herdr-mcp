@@ -252,6 +252,8 @@ const READ_HERDR_CALL_METHODS: ReadonlySet<string> = new Set([
   "herdr_mcp.terminal.search",
   "herdr_mcp.terminal.wait",
   "herdr_mcp.terminal.events",
+  "herdr_mcp.terminal.view.format",
+  "herdr_mcp.terminal.view.blob_read",
 ]);
 
 export function classifyRequestOp(op: string, args: unknown): OpClass {

@@ -10,7 +10,7 @@ import { EPOCH8_CONTRACT } from "../dist/contracts/epoch8.js";
 import { EPOCH9_CONTRACT } from "../dist/contracts/epoch9.js";
 import { isCompatibleRuntimeContract, RUNTIME_EXECUTION_CONTRACT } from "../dist/contracts/runtime.js";
 import { encodeDeviceRef } from "../dist/device-refs.js";
-import { makeLimits } from "../dist/limits.js";
+import { classifyRequestOp, makeLimits } from "../dist/limits.js";
 import { createLogger } from "../dist/logger.js";
 import { handleMcp } from "../dist/mcp-handler.js";
 
@@ -3660,4 +3660,34 @@ test("user receives fail-closed upgrade error for v7 parameters on pre-v7 runtim
   assert.equal(res.body.result.structuredContent.details.active_contract_epoch, 6);
   assert.equal(res.body.result.structuredContent.details.required_contract_epoch, 7);
   assert.deepEqual(res.body.result.structuredContent.details.unsupported_params, ["reads"]);
+});
+
+test("user gets settlement grace on default herdr_exec timeout | Given herdr_exec omits timeout_ms | When Edge computes the request budget | Then Edge adds 5s grace above the 30s runtime default without expanding herdr_inspect", async () => {
+  const d = deps();
+  const execDefault = await handleMcp(req("exec-default-grace", "tools/call", {
+    name: "herdr_exec",
+    arguments: { workspace: "w2", command: "sleep 30" },
+  }), "w1", d.value);
+  assert.equal(execDefault.body.result.isError, undefined);
+  assert.equal(d.calls[0].deadlineMs, 36_000);
+
+  const execExplicit = await handleMcp(req("exec-45s-grace", "tools/call", {
+    name: "herdr_exec",
+    arguments: { workspace: "w2", command: "sleep 45", timeout_ms: 45_000 },
+  }), "w1", d.value);
+  assert.equal(execExplicit.body.result.isError, undefined);
+  assert.equal(d.calls[1].deadlineMs, 51_000);
+
+  const inspectDefault = await handleMcp(req("inspect-default", "tools/call", {
+    name: "herdr_inspect",
+    arguments: {},
+  }), "w1", d.value);
+  assert.equal(inspectDefault.body.result.isError, undefined);
+  assert.equal(d.calls[2].deadlineMs, 31_000);
+});
+
+test("user sees terminal view reads classified as read-only | Given Edge classifies herdr_call methods | When terminal.view.format or terminal.view.blob_read is called | Then classifyRequestOp returns read while unknown terminal verbs stay mutating", () => {
+  assert.equal(classifyRequestOp("herdr_call", { method: "herdr_mcp.terminal.view.format" }), "read");
+  assert.equal(classifyRequestOp("herdr_call", { method: "herdr_mcp.terminal.view.blob_read" }), "read");
+  assert.equal(classifyRequestOp("herdr_call", { method: "herdr_mcp.terminal.unknown" }), "mutating");
 });

@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const LINK_VERSION: &str = "0.1.0";
 pub const LINK_SUBPROTOCOL: &str = "herdr-link.v1";
 pub const LINK_DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+pub const LINK_EXEC_SETTLEMENT_GRACE_MS: u64 = 5_000;
+pub const LINK_EXEC_MAX_TIMEOUT_MS: u64 =
+    LINK_DEFAULT_REQUEST_TIMEOUT_MS + LINK_EXEC_SETTLEMENT_GRACE_MS;
 pub const LINK_DEFAULT_MAX_PENDING: usize = 16;
 pub const LINK_DEFAULT_DRAIN_MS: u64 = 5_000;
 pub const RUNTIME_CACHE_TTL_MS: u64 = 5_000;
@@ -111,6 +114,18 @@ pub fn clamp_request_timeout(hint: Option<f64>, max_ms: u64) -> u64 {
             hint.floor().max(1.0).min(max_ms as f64) as u64
         }
         _ => max_ms,
+    }
+}
+
+/// Extend the internal Link settlement budget by 5s (up to 65s) when a
+/// `herdr_exec` request arrives at the 60s WS wire cap, matching Edge's
+/// `MAX_REQUEST_TIMEOUT_MS = 65_000` without raising the `<= 60_000`
+/// protocol wire validation limit.
+pub fn apply_exec_settlement_grace(operation: &str, clamped_ms: u64) -> u64 {
+    if operation == "herdr_exec" && clamped_ms == LINK_DEFAULT_REQUEST_TIMEOUT_MS {
+        LINK_EXEC_MAX_TIMEOUT_MS
+    } else {
+        clamped_ms
     }
 }
 
@@ -519,5 +534,25 @@ mod tests {
         assert!(pending.timeout_if_same(&stale_timer).is_none());
         assert!(!replacement.is_settled());
         assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn exec_settlement_grace_extends_only_capped_herdr_exec_requests() {
+        assert_eq!(
+            super::apply_exec_settlement_grace("herdr_exec", 60_000),
+            65_000
+        );
+        assert_eq!(
+            super::apply_exec_settlement_grace("herdr_exec", 35_000),
+            35_000
+        );
+        assert_eq!(
+            super::apply_exec_settlement_grace("herdr_exec", 5_000),
+            5_000
+        );
+        assert_eq!(
+            super::apply_exec_settlement_grace("herdr_inspect", 60_000),
+            60_000
+        );
     }
 }
