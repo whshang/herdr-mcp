@@ -16,7 +16,7 @@ use super::local_mcp::{LinkRuntimeTransport, RuntimeHealth, RuntimeToolResult};
 use super::request_core::{
     CODE_DUPLICATE_REQUEST, CODE_LINK_STOPPING, CODE_QUEUE_FULL, CODE_REQUEST_TIMEOUT,
     LINK_DEFAULT_MAX_PENDING, LINK_DEFAULT_REQUEST_TIMEOUT_MS, PendingInsertError, PendingRequests,
-    PendingSlot, RuntimeRequest, clamp_request_timeout,
+    PendingSlot, RuntimeRequest, apply_exec_settlement_grace, clamp_request_timeout,
 };
 use super::transport::{LinkTransportCore, TransportAction, TransportError};
 use crate::relay::protocol::{DeliveryState, RelayMessage, RuntimeContractInfo};
@@ -232,8 +232,9 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
             )]);
         }
         let request_id = request.request_id.clone();
-        let timeout_ms =
+        let base_timeout_ms =
             clamp_request_timeout(request.timeout_hint_ms(), self.config.request_timeout_ms);
+        let timeout_ms = apply_exec_settlement_grace(&request.operation, base_timeout_ms);
         let slot = match self.pending.try_insert(request, timeout_ms, now_ms) {
             Ok(slot) => slot,
             Err(PendingInsertError::DuplicateRequest(request_id)) => {
@@ -1423,5 +1424,49 @@ mod tests {
                 .iter()
                 .all(|capability| !capability.contains("client_request"))
         );
+    }
+
+    #[tokio::test]
+    async fn herdr_exec_at_wire_cap_gets_internal_settlement_grace() {
+        let exec_runtime = Arc::new(MockRuntime::new(
+            "gen-a",
+            0,
+            RuntimeToolResult::Success {
+                result: Some(json!({"ok": true})),
+            },
+        ));
+        let mut exec_runner = runner(exec_runtime, super::LINK_DEFAULT_REQUEST_TIMEOUT_MS);
+        let mut exec_msg = request_message("exec-60s", 60_000);
+        if let RelayMessage::ToolRequest(ref mut req) = exec_msg {
+            req.operation = "herdr_exec".to_owned();
+        }
+        let RelayMessage::ToolRequest(exec_req) = exec_msg else {
+            unreachable!()
+        };
+        let _ = exec_runner
+            .handle_request(RuntimeRequest::from(&exec_req), 1_000)
+            .unwrap();
+        let exec_slot = exec_runner.pending.get("exec-60s").expect("exec pending");
+        assert_eq!(exec_slot.timeout_ms, 65_000);
+
+        let inspect_runtime = Arc::new(MockRuntime::new(
+            "gen-a",
+            0,
+            RuntimeToolResult::Success {
+                result: Some(json!({"ok": true})),
+            },
+        ));
+        let mut inspect_runner = runner(inspect_runtime, super::LINK_DEFAULT_REQUEST_TIMEOUT_MS);
+        let RelayMessage::ToolRequest(inspect_req) = request_message("inspect-60s", 60_000) else {
+            unreachable!()
+        };
+        let _ = inspect_runner
+            .handle_request(RuntimeRequest::from(&inspect_req), 1_000)
+            .unwrap();
+        let inspect_slot = inspect_runner
+            .pending
+            .get("inspect-60s")
+            .expect("inspect pending");
+        assert_eq!(inspect_slot.timeout_ms, 60_000);
     }
 }
